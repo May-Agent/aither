@@ -1229,7 +1229,9 @@ async fn generic_async_compaction_folds_post_fork_turns_into_handoff_and_rotates
         compact_ceiling: 10_000,
         // High `start_distance` forks `WindowFilling` compaction on Turn 1 without hitting `should_pause`.
         start_distance: 9_900,
+        start_max_fraction: 1.0,
         warn_distance: 9_950,
+        warn_max_fraction: 1.0,
         spill_threshold: 50,
         spill_head: 10,
         user_message_budget: 2_000,
@@ -1705,7 +1707,9 @@ async fn manual_compact_while_compaction_in_flight_awaits_it_without_starting_a_
     let policy = ContextPolicy {
         compact_ceiling: 20_000,
         start_distance: 15_000,
+        start_max_fraction: 1.0,
         warn_distance: 18_000,
+        warn_max_fraction: 1.0,
         compaction_floor: 1,
         ..ContextPolicy::default()
     };

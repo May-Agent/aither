@@ -29,14 +29,15 @@ const FORK_HEADROOM: f64 = 0.9;
 ///
 /// - the *pause point*, `min(window - handoff_reserve, compact_ceiling)`,
 ///   where the loop waits for the compaction instead of sending more;
-/// - the *start point*, [`start_distance`](Self::start_distance) before it,
-///   where a background compaction is forked;
-/// - the *warn point*, [`warn_distance`](Self::warn_distance) before it,
-///   where the model is told to save its work and compact itself.
+/// - the *start point*, `min(start_distance, pause_point * start_max_fraction)`
+///   before it, where a background compaction is forked;
+/// - the *warn point*, `min(warn_distance, pause_point * warn_max_fraction)`
+///   before it, where the model is told to save its work and compact itself.
 ///
-/// The distances are fixed counts, so a window too small for them (a start
-/// distance past the point itself) forks from the first request; a host with
-/// such a window sets distances that fit it.
+/// Bounding the distances by fractions of the pause point prevents fixed
+/// token margins sized for million-token windows from collapsing mid-sized
+/// (`128k`–`262k`) windows into premature compaction, while still capping
+/// the buffer at a fixed token count on large windows.
 ///
 /// # Example
 ///
@@ -57,8 +58,7 @@ pub struct ContextPolicy {
     /// size whatever the window — so a large window is not robbed of a fifth
     /// of it and a small one is not under-reserved. The pause point is
     /// `min(window - handoff_reserve, compact_ceiling)`, capped by
-    /// [`compact_ceiling`](Self::compact_ceiling), and every compaction
-    /// threshold sits at a fixed distance below it.
+    /// [`compact_ceiling`](Self::compact_ceiling).
     pub handoff_reserve: usize,
 
     /// Most tokens the conversation may hold before it is compacted,
@@ -66,8 +66,9 @@ pub struct ContextPolicy {
     /// large window is full.
     pub compact_ceiling: usize,
 
-    /// Tokens before the pause point at which a background compaction is
-    /// forked.
+    /// Maximum tokens before the pause point at which a background compaction
+    /// is forked, further bounded by [`start_max_fraction`](Self::start_max_fraction)
+    /// of the pause point.
     ///
     /// The fork happens at a request boundary and runs concurrently with the
     /// next model turns, so this distance buys the turns needed to finish the
@@ -75,14 +76,23 @@ pub struct ContextPolicy {
     /// fork; the turn keeps running.
     pub start_distance: usize,
 
-    /// Tokens before the pause point at which the model is told once
-    /// to save its work and call `compact` itself.
+    /// Maximum fraction of the pause point (`0.0..=1.0`) that
+    /// [`start_distance`](Self::start_distance) may claim.
+    pub start_max_fraction: f32,
+
+    /// Maximum tokens before the pause point at which the model is told once
+    /// to save its work and call `compact` itself, further bounded by
+    /// [`warn_max_fraction`](Self::warn_max_fraction) of the pause point.
     ///
     /// Larger than [`start_distance`](Self::start_distance), so the model has
     /// the turns in between to reach a clean point before the harness forks a
     /// compaction of its own. Only an agent with the `compact` tool raises
     /// the alert.
     pub warn_distance: usize,
+
+    /// Maximum fraction of the pause point (`0.0..=1.0`) that
+    /// [`warn_distance`](Self::warn_distance) may claim.
+    pub warn_max_fraction: f32,
 
     /// Fraction of the window a restored-context block may occupy.
     ///
@@ -140,8 +150,10 @@ impl Default for ContextPolicy {
         Self {
             handoff_reserve: 20_000,
             compact_ceiling: 400_000,
-            start_distance: 50_000,
-            warn_distance: 80_000,
+            start_distance: 20_000,
+            start_max_fraction: 0.10,
+            warn_distance: 35_000,
+            warn_max_fraction: 0.16,
             restore_budget: 0.15,
             idle_compact_before_expiry: Duration::from_mins(6),
             compaction_floor: 20_000,
@@ -164,14 +176,24 @@ impl ContextPolicy {
     /// The token count at which a background compaction is forked.
     #[must_use]
     pub fn start_point(&self, window: u32) -> usize {
-        self.pause_point(window).saturating_sub(self.start_distance)
+        let pause = self.pause_point(window);
+        pause.saturating_sub(bounded_distance(
+            pause,
+            self.start_distance,
+            self.start_max_fraction,
+        ))
     }
 
     /// The token count at which the model is told to save its work and call
     /// `compact`.
     #[must_use]
     pub fn warn_point(&self, window: u32) -> usize {
-        self.pause_point(window).saturating_sub(self.warn_distance)
+        let pause = self.pause_point(window);
+        pause.saturating_sub(bounded_distance(
+            pause,
+            self.warn_distance,
+            self.warn_max_fraction,
+        ))
     }
 
     /// Whether the window holds enough to warn the model of the coming
@@ -238,6 +260,17 @@ fn to_f64(tokens: usize) -> f64 {
     tokens.to_f64().unwrap_or(f64::MAX)
 }
 
+/// Narrows a non-negative ratio result back to a token count.
+fn to_usize(value: f64) -> usize {
+    value.round().to_usize().unwrap_or(usize::MAX)
+}
+
+/// Bounds a fixed token distance by a fraction (`0.0..=1.0`) of `pause`.
+fn bounded_distance(pause: usize, distance: usize, max_fraction: f32) -> usize {
+    let cap = to_usize(to_f64(pause) * f64::from(max_fraction.clamp(0.0, 1.0)));
+    distance.min(cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,11 +281,12 @@ mod tests {
             count_distance: 30_000,
             ..ContextPolicy::default()
         };
-        // 1M window → pause point 400k (ceiling) → warn point 320k;
-        // endpoint counting starts at 290k estimated.
+        // 1M window → pause point 400k (ceiling) → warn point 365k;
+        // endpoint counting starts at 335k estimated.
         assert!(!policy.should_count_endpoint(100_000, 1_000_000));
-        assert!(policy.should_count_endpoint(290_000, 1_000_000));
-        assert!(policy.should_count_endpoint(320_000, 1_000_000));
+        assert!(!policy.should_count_endpoint(334_999, 1_000_000));
+        assert!(policy.should_count_endpoint(335_000, 1_000_000));
+        assert!(policy.should_count_endpoint(365_000, 1_000_000));
         // An unknown window is never counted.
         assert!(!policy.should_count_endpoint(1_000_000, 0));
     }
@@ -280,7 +314,7 @@ mod tests {
     #[test]
     fn default_points_are_ordered() {
         let policy = ContextPolicy::default();
-        for window in [100_000, 200_000, 1_000_000] {
+        for window in [100_000, 128_000, 200_000, 262_144, 1_000_000] {
             assert!(policy.warn_point(window) < policy.start_point(window));
             assert!(policy.start_point(window) < policy.pause_point(window));
             assert!(policy.pause_point(window) < window as usize);
@@ -288,19 +322,38 @@ mod tests {
     }
 
     #[test]
-    fn the_start_and_warn_points_sit_their_distances_before_the_pause_point() {
+    fn the_start_and_warn_points_bound_distances_by_pause_point_fraction() {
         let policy = ContextPolicy::default();
-        assert_eq!(policy.start_point(1_000_000), 350_000);
-        assert_eq!(policy.warn_point(1_000_000), 320_000);
-        assert_eq!(policy.start_point(200_000), 130_000);
-        assert_eq!(policy.warn_point(200_000), 100_000);
+        // 1M window (pause 400k): fixed token caps apply (20k / 35k).
+        assert_eq!(policy.start_point(1_000_000), 380_000);
+        assert_eq!(policy.warn_point(1_000_000), 365_000);
+        // 262,144 window (pause 242,144): fixed caps 20k < 24,214 and 35k < 38,743.
+        assert_eq!(policy.start_point(262_144), 222_144);
+        assert_eq!(policy.warn_point(262_144), 207_144);
+        // 200k window (pause 180k): bounded by 10% (18k) and 16% (28,800).
+        assert_eq!(policy.start_point(200_000), 162_000);
+        assert_eq!(policy.warn_point(200_000), 151_200);
+        // 128k window (pause 108k): bounded by 10% (10,800) and 16% (17,280).
+        assert_eq!(policy.start_point(128_000), 97_200);
+        assert_eq!(policy.warn_point(128_000), 90_720);
+
+        // Callers can raise the fraction caps explicitly when testing small windows.
+        let uncapped = ContextPolicy {
+            start_max_fraction: 1.0,
+            warn_max_fraction: 1.0,
+            ..policy
+        };
+        assert_eq!(uncapped.start_point(200_000), 160_000);
+        assert_eq!(uncapped.warn_point(200_000), 145_000);
     }
 
     #[test]
     fn thresholds_are_inclusive() {
         let policy = ContextPolicy::default();
-        assert!(policy.should_compact(130_000, 200_000));
-        assert!(!policy.should_compact(129_999, 200_000));
+        assert!(policy.should_compact(162_000, 200_000));
+        assert!(!policy.should_compact(161_999, 200_000));
+        assert!(policy.should_warn(151_200, 200_000));
+        assert!(!policy.should_warn(151_199, 200_000));
         assert!(policy.should_pause(180_000, 200_000));
         assert!(!policy.should_pause(179_999, 200_000));
     }
