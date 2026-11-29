@@ -8,10 +8,51 @@
 
 use std::sync::{Arc, Mutex};
 
-use aither_core::llm::model::{Parameters, Profile};
+use aither_core::llm::model::{Ability, Parameters, Profile, ToolChoice};
 use aither_core::llm::tool::ToolDefinition;
+use aither_core::llm::{LLMRequest, Message, Role};
 
 use crate::context::{Context, ContextBudget, ContextPolicy, PromptCache};
+
+/// Builds a prefix-sharing, tool-disabled [`LLMRequest`] from an agent's
+/// assembled `messages`, `parameters`, and `definitions`.
+///
+/// Every non-tool-executing side request (compaction forks, prompt
+/// suggestions, progress reports, idle `/btw`) goes through this single
+/// constructor so it always preserves the parent's tool definitions and cache
+/// parameters while disabling tool execution via [`ToolChoice::None`].
+///
+/// Any trailing mid-conversation [`Role::System`] message (the volatile live
+/// tail) is stripped first so appending a user turn never produces a
+/// `system -> user` sequence rejected by providers such as Claude.
+pub fn side_llm_request(
+    mut messages: Vec<Message>,
+    parameters: Parameters,
+    definitions: Vec<ToolDefinition>,
+    extra: impl IntoIterator<Item = Message>,
+) -> LLMRequest {
+    let leading_system = messages
+        .iter()
+        .take_while(|message| message.role() == Role::System)
+        .count();
+    while messages.len() > leading_system {
+        if let Some(pos) = messages[leading_system..]
+            .iter()
+            .rposition(|message| message.role() != Role::Configuration)
+        {
+            let index = leading_system + pos;
+            if messages[index].role() == Role::System {
+                messages.remove(index);
+                continue;
+            }
+        }
+        break;
+    }
+    messages.extend(extra);
+    LLMRequest::new(messages)
+        .with_parameters(parameters.tool_choice(ToolChoice::None))
+        .with_tool_definitions(definitions)
+}
 
 /// The parent agent's request, as a fork subagent starts from it.
 ///
@@ -86,6 +127,31 @@ impl ForkSnapshot {
     pub const fn policy(&self) -> &ContextPolicy {
         &self.context_policy
     }
+
+    /// Builds a read-only, tool-disabled side [`LLMRequest`] that shares this
+    /// snapshot's exact cached prefix (messages, tool definitions, and
+    /// prompt-cache parameters) with `extra` messages appended.
+    #[must_use]
+    pub fn side_request(&self, extra: impl IntoIterator<Item = Message>) -> LLMRequest {
+        let mut messages = self.context.build_request(&[]);
+        if !self.profile.abilities.contains(&Ability::PerMessageEffort) {
+            messages.retain(|message| message.role() != Role::Configuration);
+        }
+        let mut parameters = self.request_parameters.clone();
+        parameters.reasoning_effort = self.effort.request_effort(parameters.reasoning_effort);
+        let mid_conversation_system = self
+            .profile
+            .abilities
+            .contains(&Ability::MidConversationSystem);
+        let parameters = self.prompt_cache.clone().with_read_only(true).apply(
+            parameters,
+            &messages,
+            !self.definitions.is_empty(),
+            mid_conversation_system,
+            false,
+        );
+        side_llm_request(messages, parameters, self.definitions.clone(), extra)
+    }
 }
 
 /// The latest request of a parent agent, shared with whatever forks it.
@@ -115,5 +181,60 @@ impl ForkSource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aither_core::llm::model::OpenAIPromptCache;
+
+    #[test]
+    fn side_llm_request_preserves_tools_sets_none_and_strips_mid_system_tail() {
+        let def = ToolDefinition::from_parts(
+            std::borrow::Cow::Borrowed("terminal"),
+            std::borrow::Cow::Borrowed("Run commands"),
+            serde_json::json!({"type": "object"}),
+        )
+        .expect("tool def");
+        let mut params = Parameters::default();
+        params.cache.openai = Some(OpenAIPromptCache {
+            key: Some("sess:2".to_string()),
+            retention: None,
+        });
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::user("hi"),
+            Message::assistant("hello"),
+            Message::system("volatile live tail"),
+        ];
+
+        let req = side_llm_request(
+            messages,
+            params,
+            vec![def],
+            [Message::user("side question")],
+        );
+
+        assert_eq!(req.tool_definitions().len(), 1);
+        assert_eq!(req.tool_definitions()[0].name(), "terminal");
+        assert_eq!(req.parameters().tool_choice, ToolChoice::None);
+        assert_eq!(
+            req.parameters()
+                .cache
+                .openai
+                .as_ref()
+                .and_then(|cache| cache.key.as_deref()),
+            Some("sess:2")
+        );
+        let roles: Vec<Role> = req.messages().iter().map(Message::role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::System, Role::User, Role::Assistant, Role::User]
+        );
+        assert_eq!(
+            req.messages().last().map(Message::content),
+            Some("side question")
+        );
     }
 }

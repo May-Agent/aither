@@ -433,6 +433,7 @@ pub struct FunctionCallingConfig {
 pub enum FunctionCallingMode {
     Auto,
     Any,
+    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

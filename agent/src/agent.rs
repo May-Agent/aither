@@ -3221,6 +3221,40 @@ where
         Ok(self.context_window_snapshot(&self.last_tail))
     }
 
+    /// Builds a read-only, tool-disabled side [`LLMRequest`] that shares this
+    /// agent's exact cached prefix (messages, active tool definitions, and
+    /// prompt-cache parameters) with `extra` messages appended.
+    ///
+    /// This is a pure read: it does not advance source baselines, consume
+    /// alerts, or mutate conversation state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model profiles cannot be fetched during
+    /// initialization.
+    pub async fn side_request(
+        &mut self,
+        extra: impl IntoIterator<Item = Message>,
+    ) -> Result<LLMRequest, AgentError> {
+        self.ensure_initialized().await?;
+        let definitions = self.tools.active_definitions();
+        let messages = self.request_messages(&self.last_tail);
+        let has_tail = self.last_tail.iter().any(|block| !block.is_empty());
+        let parameters = self.prompt_cache.clone().with_read_only(true).apply(
+            self.request_parameters(),
+            &messages,
+            !definitions.is_empty(),
+            self.takes_mid_conversation_system(),
+            has_tail,
+        );
+        Ok(crate::fork::side_llm_request(
+            messages,
+            parameters,
+            definitions,
+            extra,
+        ))
+    }
+
     /// The identity this agent was built with.
     #[must_use]
     pub const fn identity(&self) -> &aither_core::llm::AgentIdentity {

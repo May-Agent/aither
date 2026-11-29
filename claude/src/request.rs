@@ -1461,12 +1461,11 @@ pub fn filter_tool_definitions(
     choice: &ToolChoice,
 ) -> Vec<ToolDefinition> {
     match choice {
-        ToolChoice::None => Vec::new(),
         ToolChoice::Exact(name) => definitions
             .into_iter()
             .filter(|tool| tool.name() == name)
             .collect(),
-        ToolChoice::Auto | ToolChoice::Required => definitions,
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::None => definitions,
     }
 }
 
@@ -1792,6 +1791,15 @@ mod tests {
     /// tool list, and that variant takes no parallelism hint.
     #[test]
     fn none_tool_choice_maps_to_the_none_variant() {
+        let def = ToolDefinition::from_parts(
+            std::borrow::Cow::Borrowed("terminal"),
+            std::borrow::Cow::Borrowed("Run commands"),
+            serde_json::json!({"type": "object"}),
+        )
+        .expect("tool def");
+        let kept = filter_tool_definitions(vec![def], &ToolChoice::None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name(), "terminal");
         let serialized = tool_choice_json(&ToolChoice::None, Some(false));
         assert_eq!(serialized["type"], "none");
         assert_eq!(serialized.get("disable_parallel_tool_use"), None);
