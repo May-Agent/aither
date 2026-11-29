@@ -45,6 +45,7 @@ pub use space::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentGrant {
     worktrees: Vec<WorktreeGrant>,
+    read_only: bool,
 }
 
 /// One directory a subagent may write, and whether it may commit there.
@@ -59,6 +60,22 @@ impl SubagentGrant {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A grant for a read-only subagent that writes only its own temporary
+    /// space and needs no working copy of the launcher's repository.
+    #[must_use]
+    pub const fn read_only() -> Self {
+        Self {
+            worktrees: Vec::new(),
+            read_only: true,
+        }
+    }
+
+    /// Whether this grant is for a read-only subagent.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Lets the subagent write the directory `path`, usually a linked worktree

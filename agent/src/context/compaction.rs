@@ -20,10 +20,11 @@
 //! conversation. aither reads from it only what restoration needs, the
 //! [`Restoration`]. [`HandoffDocument`] is the schema aither ships.
 //!
-//! Structured output is tried first; a model that ignores the schema gets
-//! exactly one corrective retry quoting its own failure, and then the
-//! compaction is reported as failed instead of silently storing something
-//! unusable.
+//! Structured output is tried first; a model whose response does not parse
+//! or validate gets up to two corrective retries quoting its own failure
+//! (first preserving structured output, then falling back to raw JSON text),
+//! and then the compaction is reported as failed instead of silently storing
+//! something unusable.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -658,6 +659,37 @@ impl<D> std::fmt::Debug for CompactionFork<D> {
     }
 }
 
+/// Attempts structured handoff generation and validates the parsed document.
+///
+/// Returns `Ok(Ok(document))` when valid, `Ok(Err((reason, bad_response)))`
+/// when the model replied with an unparseable or invalid document, or
+/// `Err(CompactionError::Provider { .. })` on provider failure.
+async fn try_structured_handoff<D: HandoffSchema, M: LanguageModel>(
+    model: &M,
+    request: LLMRequest,
+) -> Result<Result<D, (String, Option<String>)>, CompactionError> {
+    match model.generate::<D>(request).await {
+        Ok(document) => match document.validate() {
+            Ok(()) => Ok(Ok(document)),
+            Err(error) => Ok(Err((error.reason, None))),
+        },
+        Err(GenerateError::Provider(error)) => Err(CompactionError::Provider {
+            message: error.to_string(),
+            failure: error.failure(),
+        }),
+        Err(GenerateError::Parse { source, response }) => {
+            let reason = GenerateError::<M::Error>::Parse {
+                source,
+                response: response.clone(),
+            }
+            .to_string();
+            let trimmed = response.trim();
+            let bad = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            Ok(Err((reason, bad)))
+        }
+    }
+}
+
 impl<D: HandoffSchema> CompactionFork<D> {
     /// Forks `request` — the exact request the run is about to send — into a
     /// compaction request for a `D`, optionally focused by `focus`.
@@ -754,17 +786,19 @@ impl<D: HandoffSchema> CompactionFork<D> {
 
     /// Runs the compaction against `model`.
     ///
-    /// Structured output is attempted first. A schema mismatch — the common
-    /// failure for models without native structured output — or a document
-    /// [`D::validate`](HandoffSchema::validate) rejects earns one corrective
-    /// retry, [`D::retry`](HandoffSchema::retry), that quotes the failure
-    /// back to the model. The accepted document is rendered with the file
-    /// index and split into the handoff and its restoration.
+    /// Structured output is attempted first. A schema mismatch or a document
+    /// [`D::validate`](HandoffSchema::validate) rejects earns up to two
+    /// corrective retries, [`D::retry`](HandoffSchema::retry), quoting the
+    /// failure back to the model: the first retry keeps structured output
+    /// enabled so schema-capable providers still enforce the JSON schema, and
+    /// the final retry falls back to plain text parsing for providers whose
+    /// structured output mode misbehaves. The accepted document is rendered
+    /// with the file index and split into the handoff and its restoration.
     ///
     /// # Errors
     ///
-    /// Returns [`CompactionError`] when the provider fails, or when the
-    /// retry also fails to produce a valid document.
+    /// Returns [`CompactionError`] when the provider fails, or when every
+    /// corrective retry also fails to produce a valid document.
     pub async fn run<M: LanguageModel>(
         self,
         model: M,
@@ -782,9 +816,9 @@ impl<D: HandoffSchema> CompactionFork<D> {
             request.messages(),
             references.as_ref(),
         );
-        let reason = match model.generate::<D>(request.clone()).await {
-            Ok(document) => match document.validate() {
-                Ok(()) => {
+        let (mut reason, mut bad_response) =
+            match try_structured_handoff::<D, M>(&model, request.clone()).await? {
+                Ok(document) => {
                     return Ok(CompletedCompaction::new(
                         fork_point,
                         document,
@@ -792,24 +826,47 @@ impl<D: HandoffSchema> CompactionFork<D> {
                         attachment_catalog,
                     ));
                 }
-                Err(error) => error.reason,
-            },
-            Err(GenerateError::Provider(error)) => {
-                return Err(CompactionError::Provider {
-                    message: error.to_string(),
-                    failure: error.failure(),
-                });
-            }
-            Err(error @ GenerateError::Parse { .. }) => error.to_string(),
-        };
+                Err(invalid) => invalid,
+            };
 
-        tracing::warn!(reason = %reason, "retrying compaction with a corrective prompt");
         let (mut messages, parameters, definitions) = request.into_parts();
+        if let Some(previous) = bad_response.take() {
+            messages.push(Message::assistant(previous));
+        }
         messages.push(Message::user(D::retry(&reason)));
-        let retry_request = LLMRequest::new(messages)
+
+        // Retry 1: keep structured output enabled so schema-capable models can
+        // correct a field type or validation error without losing schema enforcement.
+        tracing::warn!(attempt = 1, reason = %reason, "retrying compaction with structured output");
+        let structured_retry = LLMRequest::new(messages.clone())
+            .with_parameters(parameters.clone())
+            .with_tool_definitions(definitions.clone());
+        match try_structured_handoff::<D, M>(&model, structured_retry).await? {
+            Ok(document) => {
+                return Ok(CompletedCompaction::new(
+                    fork_point,
+                    document,
+                    file_index,
+                    attachment_catalog,
+                ));
+            }
+            Err((next_reason, next_bad)) => {
+                reason = next_reason;
+                bad_response = next_bad;
+            }
+        }
+
+        // Retry 2: fall back to plain completion parsing for models whose
+        // structured-output mode fails to conform.
+        tracing::warn!(attempt = 2, reason = %reason, "retrying compaction with raw JSON fallback");
+        if let Some(previous) = bad_response.take() {
+            messages.push(Message::assistant(previous));
+        }
+        messages.push(Message::user(D::retry(&reason)));
+        let fallback_request = LLMRequest::new(messages)
             .with_parameters(parameters)
             .with_tool_definitions(definitions);
-        let response = collect_text(&model, retry_request).await?;
+        let response = collect_text(&model, fallback_request).await?;
         let document = parse_handoff::<D>(&response)?;
         document.validate()?;
         Ok(CompletedCompaction::new(
@@ -1413,5 +1470,130 @@ mod tests {
             breakpoints.first.target,
             ClaudeCacheBreakpointTarget::LastSystem
         );
+    }
+
+    /// Replays a scripted sequence of responses across successive calls.
+    struct ScriptedModel {
+        responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        seen: std::sync::Mutex<Vec<LLMRequest>>,
+    }
+
+    impl ScriptedModel {
+        fn new(responses: impl IntoIterator<Item = &'static str>) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(
+                    responses.into_iter().map(str::to_string).collect(),
+                ),
+                seen: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    impl LanguageModel for ScriptedModel {
+        type Error = NoError;
+
+        fn respond(
+            &self,
+            request: LLMRequest,
+        ) -> impl futures_lite::Stream<Item = Result<Event, Self::Error>> + Send {
+            self.seen.lock().unwrap().push(request);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default();
+            futures_lite::stream::iter([Ok(Event::Text(next))])
+        }
+
+        fn profile(
+            &self,
+        ) -> impl std::future::Future<
+            Output = Result<aither_core::llm::model::Profile, Self::Error>,
+        > + Send {
+            std::future::ready(Ok(aither_core::llm::model::Profile::new(
+                "scripted",
+                "test",
+                "scripted",
+                "scripted model",
+                1_000_000,
+            )))
+        }
+    }
+
+    const VALID_HANDOFF_JSON: &str = r#"{"current_task":"port libexpat","key_decisions":["use gas"],"context_files":[],"errors_fixes":["fixed stack align"],"pending_work":["finish utf16"],"recovery_hints":[],"skills":[]}"#;
+    const MAP_FOR_SEQUENCE_JSON: &str = r#"{"current_task":"port libexpat","key_decisions":[],"context_files":[],"errors_fixes":{"stack":"align"},"pending_work":[],"recovery_hints":[],"skills":[]}"#;
+
+    #[tokio::test]
+    async fn compaction_recovers_from_invalid_field_type_with_structured_retry() {
+        let main = LLMRequest::new(vec![Message::system("prefix"), Message::user("work")]);
+        let fork =
+            CompactionFork::<HandoffDocument>::new(&main, 3, &[], None, &[], &[]).expect("fork");
+        let model = ScriptedModel::new([MAP_FOR_SEQUENCE_JSON, VALID_HANDOFF_JSON]);
+
+        let completed = fork.run(&model).await.expect("retry 1 should recover");
+        assert_eq!(completed.fork_point, 3);
+        assert!(completed.handoff.text().contains("port libexpat"));
+
+        let seen = std::mem::take(&mut *model.seen.lock().unwrap());
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1].parameters().structured_outputs,
+            "first corrective retry must keep structured output enabled"
+        );
+        let retry_prompt = seen[1].messages().iter().rev().nth(1).unwrap().content();
+        assert!(
+            retry_prompt.contains("invalid type: map, expected a sequence"),
+            "retry prompt must quote the parse error: {retry_prompt}"
+        );
+        assert!(
+            seen[1]
+                .messages()
+                .iter()
+                .any(|m| m.role() == Role::Assistant && m.content().contains("errors_fixes")),
+            "retry request should include the invalid assistant output for role alternation"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_falls_back_to_second_retry_after_two_invalid_attempts() {
+        let main = LLMRequest::new(vec![Message::system("prefix"), Message::user("work")]);
+        let fork =
+            CompactionFork::<HandoffDocument>::new(&main, 5, &[], None, &[], &[]).expect("fork");
+        let empty_task = r#"{"current_task":"   ","key_decisions":[],"context_files":[],"errors_fixes":[],"pending_work":[],"recovery_hints":[],"skills":[]}"#;
+        let model = ScriptedModel::new([
+            MAP_FOR_SEQUENCE_JSON,
+            empty_task,
+            "```json\n{\"current_task\":\"recovered on fallback\",\"key_decisions\":[],\"context_files\":[],\"errors_fixes\":[],\"pending_work\":[],\"recovery_hints\":[],\"skills\":[]}\n```",
+        ]);
+
+        let completed = fork
+            .run(&model)
+            .await
+            .expect("second fallback retry should recover");
+        assert!(completed.handoff.text().contains("recovered on fallback"));
+
+        let seen = std::mem::take(&mut *model.seen.lock().unwrap());
+        assert_eq!(seen.len(), 3);
+        assert!(!seen[2].parameters().structured_outputs);
+    }
+
+    #[tokio::test]
+    async fn compaction_reports_invalid_when_every_retry_fails() {
+        let main = LLMRequest::new(vec![Message::system("prefix"), Message::user("work")]);
+        let fork =
+            CompactionFork::<HandoffDocument>::new(&main, 2, &[], None, &[], &[]).expect("fork");
+        let model = ScriptedModel::new([
+            MAP_FOR_SEQUENCE_JSON,
+            MAP_FOR_SEQUENCE_JSON,
+            MAP_FOR_SEQUENCE_JSON,
+        ]);
+
+        let error = fork
+            .run(&model)
+            .await
+            .expect_err("all invalid responses must fail");
+        assert!(matches!(error, CompactionError::Invalid { .. }));
+        assert_eq!(model.seen.lock().unwrap().len(), 3);
     }
 }

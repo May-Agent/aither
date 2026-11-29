@@ -58,6 +58,9 @@ pub struct RunSpace<'a> {
     /// where the launching command ran, else the launcher's working
     /// directory.
     pub caller: &'a Path,
+    /// Whether the subagent was launched read-only and needs no working copy
+    /// of the launcher's repository.
+    pub read_only: bool,
 }
 
 /// What an embedder made in a run's space.
