@@ -810,6 +810,8 @@ struct ResolvedLaunch {
     /// The container workspace mount, for a container terminal.
     mount: Option<MountRoot>,
     granted: ResolvedGrant,
+    /// Whether the subagent was launched read-only.
+    read_only: bool,
 }
 
 /// The main agent's working directory, carried from one foreground command
@@ -1533,6 +1535,7 @@ where
         }
         let spaces_root = working_dir.join(SUBAGENT_SPACES_DIR);
         let mount = self.container_mount().await?;
+        let read_only = grant.is_read_only();
         let granted = grant
             .resolve(
                 Launcher {
@@ -1562,6 +1565,7 @@ where
             spaces_root,
             mount,
             granted,
+            read_only,
         })
     }
 
@@ -1587,6 +1591,7 @@ where
             spaces_root,
             mount,
             granted,
+            read_only,
         }: ResolvedLaunch,
         caller: Option<&Path>,
         name: String,
@@ -1630,6 +1635,7 @@ where
                     space: &space,
                     launcher,
                     caller: caller.unwrap_or(launcher),
+                    read_only,
                 };
                 match prepare_space(spaces, run).await {
                     Ok(prepared) => Some(prepared),
@@ -10907,6 +10913,52 @@ mod tests {
             seen,
         });
         (tool, seen_rx)
+    }
+
+    /// A read-only grant tells `SubagentSpaces::prepare` that `run.read_only`
+    /// is true so the embedder can skip creating a working copy clone, while
+    /// a default grant reports `run.read_only == false`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_subagent_grant_marks_run_space_read_only() {
+        struct ReadOnlySpy {
+            flags: async_channel::Sender<bool>,
+        }
+
+        impl SubagentSpaces for ReadOnlySpy {
+            type Error = std::io::Error;
+
+            async fn prepare(&self, run: RunSpace<'_>) -> Result<PreparedSpace, std::io::Error> {
+                self.flags
+                    .send(run.read_only)
+                    .await
+                    .expect("test records read_only");
+                Ok(PreparedSpace::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let (tx, rx) = async_channel::unbounded();
+        let parent = configured_test_terminal(
+            dir.path(),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        )
+        .await
+        .with_subagent_spaces(ReadOnlySpy { flags: tx });
+
+        let _ro = parent
+            .subagent(SubagentGrant::read_only(), None, "explore")
+            .await
+            .expect("read-only subagent space prepares");
+        assert!(rx.try_recv().expect("read_only flag recorded"));
+
+        let _rw = parent
+            .subagent(SubagentGrant::new(), None, "worker")
+            .await
+            .expect("writable subagent space prepares");
+        assert!(!rx.try_recv().expect("writable flag recorded"));
     }
 
     /// A subagent works in the clone its launcher's spaces prepared: it

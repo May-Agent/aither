@@ -1,3 +1,13 @@
 That response could not be used as a handoff document: {{ reason }}
 
-Reply with the JSON object only -- no prose, no markdown, no code fences -- using exactly the keys `current_task`, `key_decisions`, `context_files`, `errors_fixes`, `pending_work`, `recovery_hints`, `skills` and `attachments`. `current_task` must be a non-empty string.
+Reply with the JSON object only -- no prose, no markdown, no code fences -- using exactly these keys and types:
+- `current_task`: non-empty string
+- `key_decisions`: array of strings (`string[]`)
+- `context_files`: array of `{path, lines, why}` objects
+- `errors_fixes`: array of strings (`string[]`)
+- `pending_work`: array of strings (`string[]`)
+- `recovery_hints`: array of strings (`string[]`)
+- `skills`: array of strings (`string[]`)
+- `attachments`: array of `{id, why}` objects
+
+Every list field must be a JSON array (`[...]`), never a JSON object (`{...}`).
