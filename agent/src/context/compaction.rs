@@ -729,37 +729,18 @@ impl<D: HandoffSchema> CompactionFork<D> {
             skills,
             attachments,
         });
-        let mut messages = request.messages().to_vec();
-        let leading_system = messages
-            .iter()
-            .take_while(|message| message.role() == Role::System)
-            .count();
-        // Strip any trailing mid-conversation `Role::System` message (the
-        // volatile live tail) so the appended user instruction never follows a
-        // mid-conversation system turn (`system -> user` is rejected by Claude)
-        // and the fork replays only the cached prefix.
-        while messages.len() > leading_system {
-            if let Some(pos) = messages[leading_system..]
-                .iter()
-                .rposition(|message| message.role() != Role::Configuration)
-            {
-                let index = leading_system + pos;
-                if messages[index].role() == Role::System {
-                    messages.remove(index);
-                    continue;
-                }
-            }
-            break;
-        }
-        messages.push(Message::user(instruction));
+        let fork_request = crate::fork::side_llm_request(
+            request.messages().to_vec(),
+            request.parameters().clone(),
+            request.tool_definitions().to_vec(),
+            [Message::user(instruction)],
+        );
         Ok(Self {
             fork_point,
             previous_file_index: previous_file_index.to_vec(),
             references: None,
             attachment_catalog: attachments.to_vec(),
-            request: LLMRequest::new(messages)
-                .with_parameters(request.parameters().clone())
-                .with_tool_definitions(request.tool_definitions().to_vec()),
+            request: fork_request,
             schema: PhantomData,
         })
     }
@@ -1348,6 +1329,11 @@ mod tests {
             fork.request().tool_definitions().len(),
             main.tool_definitions().len(),
             "the compaction request carries the same tools"
+        );
+        assert_eq!(
+            fork.request().parameters().tool_choice,
+            aither_core::llm::model::ToolChoice::None,
+            "the compaction request keeps tools for cache parity while disabling tool calls"
         );
         assert_eq!(fork.request().messages().len(), main.messages().len() + 1);
         for (index, message) in main.messages().iter().enumerate() {

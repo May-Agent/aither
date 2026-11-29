@@ -640,12 +640,11 @@ fn tool_choice(params: &Parameters, has_tools: bool) -> Option<ToolChoicePayload
 
 fn filter_tool_definitions(defs: Vec<ToolDefinition>, choice: &ToolChoice) -> Vec<ToolDefinition> {
     match choice {
-        ToolChoice::None => Vec::new(),
         ToolChoice::Exact(name) => defs
             .into_iter()
             .filter(|tool| tool.name() == name)
             .collect(),
-        ToolChoice::Auto | ToolChoice::Required => defs,
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::None => defs,
     }
 }
 
@@ -1464,5 +1463,23 @@ mod tests {
             expires_at: 123,
         };
         assert!(!format!("{session:?}").contains("tid=secret_tid"));
+    }
+
+    #[test]
+    fn tool_choice_none_preserves_tool_definitions_and_sets_none() {
+        let def = ToolDefinition::from_parts(
+            std::borrow::Cow::Borrowed("terminal"),
+            std::borrow::Cow::Borrowed("Run commands"),
+            serde_json::json!({"type": "object"}),
+        )
+        .expect("tool def");
+        let kept = filter_tool_definitions(vec![def], &ToolChoice::None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name(), "terminal");
+        let params = Parameters::default().tool_choice(ToolChoice::None);
+        assert_eq!(
+            serde_json::to_value(tool_choice(&params, true)).expect("serialize"),
+            serde_json::json!("none")
+        );
     }
 }

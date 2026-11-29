@@ -167,12 +167,11 @@ async fn build_generate_request(
     let (system_instruction, contents) = messages_to_gemini(&messages).await?;
 
     let tool_defs: Vec<ToolDefinition> = match &parameters.tool_choice {
-        ToolChoice::None => Vec::new(),
         ToolChoice::Exact(name) => tool_defs
             .into_iter()
             .filter(|tool| tool.name() == name)
             .collect(),
-        ToolChoice::Auto | ToolChoice::Required => tool_defs,
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::None => tool_defs,
     };
     let has_function_tools = !tool_defs.is_empty();
 
@@ -707,7 +706,7 @@ fn build_tool_config(parameters: &Parameters, has_tools: bool) -> Option<ToolCon
         return None;
     }
     let (mode, allowed) = match &parameters.tool_choice {
-        ToolChoice::None => return None,
+        ToolChoice::None => (FunctionCallingMode::None, None),
         ToolChoice::Auto => (FunctionCallingMode::Auto, None),
         ToolChoice::Required => (FunctionCallingMode::Any, None),
         ToolChoice::Exact(name) => (FunctionCallingMode::Any, Some(vec![name.clone()])),
@@ -1262,5 +1261,14 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["functionResponse"]["name"], "screen");
         assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn tool_choice_none_emits_none_mode_when_tools_present() {
+        let params = Parameters::default().tool_choice(ToolChoice::None);
+        let config = build_tool_config(&params, true).expect("tool config");
+        let value = serde_json::to_value(config).expect("serialize");
+        assert_eq!(value["functionCallingConfig"]["mode"], "NONE");
+        assert!(build_tool_config(&params, false).is_none());
     }
 }

@@ -1097,7 +1097,10 @@ fn responses_stream_inner(
 
     async_stream::stream! {
         let mut response_tools = convert_responses_tools(tool_defs);
-        let allow_builtins = matches!(snapshot.tool_choice, ToolChoice::Auto | ToolChoice::Required);
+        let allow_builtins = matches!(
+            snapshot.tool_choice,
+            ToolChoice::Auto | ToolChoice::Required | ToolChoice::None
+        );
         if allow_builtins {
             let native_tools = snapshot.openai_tools.clone();
             if snapshot.websearch || native_tools.web_search.is_some() {
@@ -2357,6 +2360,26 @@ mod tests {
         assert!(!provider_dbg.contains("sk-provider-secret"));
         assert!(provider_dbg.contains("[REDACTED]"));
     }
+
+    #[test]
+    fn tool_choice_none_preserves_tool_definitions_for_prefix_cache() {
+        let def = aither_core::llm::tool::ToolDefinition::from_parts(
+            std::borrow::Cow::Borrowed("terminal"),
+            std::borrow::Cow::Borrowed("Run commands"),
+            serde_json::json!({"type": "object"}),
+        )
+        .expect("tool def");
+        let kept = filter_tool_definitions(vec![def], &ToolChoice::None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name(), "terminal");
+        let snapshot = ParameterSnapshot::from(
+            &aither_core::llm::model::Parameters::default().tool_choice(ToolChoice::None),
+        );
+        assert_eq!(
+            serde_json::to_value(responses_tool_choice(&snapshot, true)).expect("serialize"),
+            serde_json::json!("none")
+        );
+    }
 }
 
 fn filter_tool_definitions(
@@ -2364,12 +2387,11 @@ fn filter_tool_definitions(
     choice: &ToolChoice,
 ) -> Vec<aither_core::llm::tool::ToolDefinition> {
     match choice {
-        ToolChoice::None => Vec::new(),
         ToolChoice::Exact(name) => defs
             .into_iter()
             .filter(|tool| tool.name() == name)
             .collect(),
-        ToolChoice::Auto | ToolChoice::Required => defs,
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::None => defs,
     }
 }
 
