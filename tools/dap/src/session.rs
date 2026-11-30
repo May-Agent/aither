@@ -582,9 +582,9 @@ impl DebugSession {
 
     /// Dispatches an in-session [`DebugArgs`] command and returns its [`DebugResult`].
     ///
-    /// Session-creating commands (`launch`, `attach`, `connect`) return
-    /// [`DapError::RequiresHostBroker`] because creating or connecting transports
-    /// belongs to the host broker.
+    /// Host-managed commands (`launch`, `attach`, `connect`, `crash`) return
+    /// [`DapError::RequiresHostBroker`] because creating transports or running
+    /// one-shot crash captures belongs to the host broker.
     ///
     /// # Errors
     ///
@@ -594,6 +594,7 @@ impl DebugSession {
             DebugArgs::Launch { .. } => Err(DapError::RequiresHostBroker("launch")),
             DebugArgs::Attach { .. } => Err(DapError::RequiresHostBroker("attach")),
             DebugArgs::Connect { .. } => Err(DapError::RequiresHostBroker("connect")),
+            DebugArgs::Crash { .. } => Err(DapError::RequiresHostBroker("crash")),
             DebugArgs::Status => Ok(DebugResult::Status(self.status().await?)),
             DebugArgs::Detach => {
                 let target_pid = self.status().await.ok().and_then(|s| s.target_pid);

@@ -203,7 +203,7 @@ impl OutputBuffer {
 
 /// Finds the smallest valid UTF-8 character boundary in `s` such that
 /// `s[boundary..].len() <= max_bytes`.
-const fn truncate_tail_utf8(s: &str, max_bytes: usize) -> usize {
+pub(crate) const fn truncate_tail_utf8(s: &str, max_bytes: usize) -> usize {
     let target = s.len().saturating_sub(max_bytes);
     let mut idx = target;
     while idx < s.len() && !s.is_char_boundary(idx) {
