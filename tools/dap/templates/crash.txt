@@ -1,0 +1,16 @@
+{% match crash.outcome %}{% when CrashOutcome::Crashed { signal, detail } %}Crash snapshot for {{ crash.program }}{% if let Some(dbg) = crash.debugger %} ({{ dbg }}){% endif %}: crashed with {{ signal }}{% if let Some(detail) = detail %} — {{ detail }}{% endif %}.{% when CrashOutcome::Exited { exit_code } %}Crash snapshot for {{ crash.program }}{% if let Some(dbg) = crash.debugger %} ({{ dbg }}){% endif %}: exited without crashing{% if let Some(code) = exit_code %} (exit code {{ code }}){% endif %}.{% when CrashOutcome::TimedOut { timeout_ms } %}Crash snapshot for {{ crash.program }}{% if let Some(dbg) = crash.debugger %} ({{ dbg }}){% endif %}: timed out after {{ timeout_ms }}ms and was terminated.{% endmatch %}{% if let Some(pc) = crash.pc %}
+PC: {{ pc }}{% endif %}{% if let Some(addr) = crash.fault_address %}
+Fault address: {{ addr }}{% endif %}{% if let Some(thread) = crash.faulting_thread %}
+Faulting thread: {{ thread }}{% endif %}{% if !crash.frames.is_empty() %}
+Backtrace ({{ crash.frames.len() }} frames):{% for frame in crash.frames %}
+- {{ frame }}{% endfor %}{% endif %}{% if let Some(snippet) = crash.source_snippet %}
+Source ({{ snippet.path }}):{% for line in snippet.lines %}
+{% if line.current %}> {% else %}  {% endif %}{{ line.line }} | {{ line.text }}{% endfor %}{% endif %}{% if !crash.registers.is_empty() %}
+Registers:{% for reg in crash.registers %}{% if loop.index0 % 4 == 0 %}
+  {% else %}  {% endif %}{{ reg }}{% endfor %}{% endif %}{% if !crash.disassembly.is_empty() %}
+Disassembly:{% for insn in crash.disassembly %}
+{{ insn }}{% endfor %}{% endif %}{% if let Some(out) = crash.stdout %}
+Stdout{% if out.dropped_bytes > 0 %} (last {{ out.text.len() }} bytes; {{ out.dropped_bytes }} bytes truncated){% endif %}:
+{{ out.text }}{% endif %}{% if let Some(err) = crash.stderr %}
+Stderr{% if err.dropped_bytes > 0 %} (last {{ err.text.len() }} bytes; {{ err.dropped_bytes }} bytes truncated){% endif %}:
+{{ err.text }}{% endif %}

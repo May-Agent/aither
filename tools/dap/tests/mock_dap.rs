@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use aither_core::llm::{IntoToolResult, Tool, ToolContext};
 use aither_dap::{
-    AnyDapTransport, BreakpointTarget, DapError, DapEvent, DapRequest, DapResponse, DebugArgs,
-    DebugNotification, DebugResult, DebugSession, DebugSessionConfig, DebugSessionState, DebugTool,
-    EvalContext, ExecutionOutcome, FrameReader, FunctionBreakpointSpec, OutputBufferConfig,
-    OutputCategory, ProtocolMessage, SourceBreakpointSpec, TcpTransport, VariablesView, channel,
+    AnyDapTransport, BoundedTail, BreakpointTarget, CrashFrame, CrashOutcome, CrashSnapshot,
+    DapError, DapEvent, DapRequest, DapResponse, DebugArgs, DebugNotification, DebugResult,
+    DebugSession, DebugSessionConfig, DebugSessionState, DebugTool, DisassemblyLine, EvalContext,
+    ExecutionOutcome, FrameReader, FunctionBreakpointSpec, OutputBufferConfig, OutputCategory,
+    ProtocolMessage, RegisterValue, SourceBreakpointSpec, TcpTransport, VariablesView, channel,
     write_message,
 };
 use async_net::{TcpListener, TcpStream};
@@ -661,6 +662,20 @@ async fn tcp_lifecycle_breakpoints_snapshots_lazy_vars_and_output() {
             .await,
         Err(DapError::RequiresHostBroker("launch"))
     ));
+    assert!(matches!(
+        session
+            .handle_command(&DebugArgs::Crash {
+                program: "demo".to_owned(),
+                adapter: None,
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms: None,
+                disasm_lines: None,
+                args: Vec::new(),
+            })
+            .await,
+        Err(DapError::RequiresHostBroker("crash"))
+    ));
 
     let detached = session.handle_command(&DebugArgs::Detach).await.unwrap();
     assert!(matches!(detached, DebugResult::Detached { .. }));
@@ -780,6 +795,88 @@ async fn debug_tool_reports_unavailable_without_broker_and_renders_broker_respon
         .into_tool_result();
     assert!(!out.is_error());
     assert!(out.render_for_model().contains("asynchronous notification"));
+    host.await.unwrap();
+}
+
+#[tokio::test]
+async fn debug_tool_dispatches_crash_and_renders_snapshot() {
+    let (broker, queue) = channel();
+    let tool = DebugTool::new("s-crash".to_owned(), Some(broker));
+    let host = tokio::spawn(async move {
+        let req = queue.next().await.unwrap();
+        assert_eq!(req.args.session_id, "s-crash");
+        let DebugArgs::Crash {
+            program,
+            disasm_lines,
+            args,
+            ..
+        } = &req.args.args
+        else {
+            panic!("expected Crash args");
+        };
+        assert_eq!(program, "./boom");
+        assert_eq!(*disasm_lines, Some(16));
+        assert_eq!(args, &["--trigger"]);
+
+        let program = program.clone();
+        req.respond(Ok(DebugResult::Crash(Box::new(CrashSnapshot {
+            program,
+            debugger: Some("lldb".to_owned()),
+            outcome: CrashOutcome::Crashed {
+                signal: "SIGSEGV".to_owned(),
+                detail: None,
+            },
+            pc: Some("0x100003f40".to_owned()),
+            fault_address: Some("0x0".to_owned()),
+            faulting_thread: Some("thread #1".to_owned()),
+            frames: vec![CrashFrame {
+                index: 0,
+                address: Some("0x100003f40".to_owned()),
+                symbol: "boom".to_owned(),
+                module: None,
+                file: Some("boom.c".to_owned()),
+                line: Some(7),
+            }],
+            source_snippet: None,
+            registers: vec![RegisterValue {
+                name: "x0".to_owned(),
+                value: "0x0".to_owned(),
+            }],
+            disassembly: vec![DisassemblyLine {
+                address: "0x100003f40".to_owned(),
+                symbol_offset: Some("<boom+4>".to_owned()),
+                instruction: "ldr w8, [x0]".to_owned(),
+                current: true,
+            }],
+            stdout: BoundedTail::from_str_bounded("ready\n", 1024),
+            stderr: None,
+        }))))
+        .unwrap();
+    });
+
+    let out = tool
+        .call(
+            DebugArgs::Crash {
+                program: "./boom".to_owned(),
+                adapter: None,
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms: Some(5_000),
+                disasm_lines: Some(16),
+                args: vec!["--trigger".to_owned()],
+            },
+            ToolContext::new(),
+        )
+        .await
+        .unwrap()
+        .into_tool_result();
+    assert!(!out.is_error());
+    let text = out.render_for_model();
+    assert!(text.contains("crashed with SIGSEGV"));
+    assert!(text.contains("#0 0x100003f40 boom at boom.c:7"));
+    assert!(text.contains("x0 = 0x0"));
+    assert!(text.contains("> 0x100003f40 <boom+4>: ldr w8, [x0]"));
+    assert!(text.contains("ready\n"));
     host.await.unwrap();
 }
 

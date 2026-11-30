@@ -41,6 +41,7 @@
 
 pub mod breakpoints;
 pub mod client;
+pub mod crash;
 pub mod error;
 pub mod framing;
 pub mod output;
@@ -56,6 +57,10 @@ pub use breakpoints::{
     SourceBreakpointSpec,
 };
 pub use client::DapClient;
+pub use crash::{
+    BoundedTail, CrashFrame, CrashOutcome, CrashSnapshot, DEFAULT_CRASH_DISASM_LINES,
+    DEFAULT_CRASH_OUTPUT_MAX_BYTES, DEFAULT_CRASH_TIMEOUT, DisassemblyLine, RegisterValue,
+};
 pub use error::DapError;
 pub use framing::{FrameReader, MAX_FRAME_BYTES, write_message};
 pub use output::{OutputBuffer, OutputBufferConfig, OutputCategory, OutputEntry, OutputSnapshot};

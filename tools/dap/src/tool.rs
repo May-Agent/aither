@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::breakpoints::{BreakpointTarget, ManagedBreakpoint};
+use crate::crash::CrashSnapshot;
 use crate::output::{OutputCategory, OutputSnapshot};
 use crate::snapshot::{
     EvalResult, IndexedFrame, StackSnapshot, StopSummary, ThreadSummary, VariablesView,
@@ -60,8 +61,8 @@ impl EvalContext {
 ///
 /// Use `launch`, `attach`, or `connect` to start a session, `break` / `unbreak`
 /// to manage breakpoints, `continue` / `next` / `step-in` / `step-out` / `pause`
-/// to control execution, and `threads` / `stack` / `vars` / `eval` / `output`
-/// to inspect state.
+/// to control execution, `threads` / `stack` / `vars` / `eval` / `output`
+/// to inspect state, and `crash` for one-shot crash diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum DebugArgs {
@@ -267,6 +268,31 @@ pub enum DebugArgs {
         #[serde(default)]
         clear: bool,
     },
+    /// Run an executable in a single-shot crash capture and report signal, fault PC,
+    /// backtrace, general-purpose registers, disassembly, and bounded output.
+    Crash {
+        /// Path to the executable to run.
+        program: String,
+        /// Optional debugger override (auto-selected when omitted).
+        #[serde(default)]
+        adapter: Option<String>,
+        /// Working directory for the target process.
+        #[serde(default)]
+        cwd: Option<String>,
+        /// Environment overrides as `KEY=VALUE` entries.
+        #[serde(default)]
+        env: Vec<String>,
+        /// Bounded execution timeout in milliseconds before terminating the target.
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Number of disassembly instructions to capture around the fault PC.
+        #[serde(default)]
+        disasm_lines: Option<usize>,
+        /// Program arguments passed to the target.
+        #[serde(default)]
+        #[schemars(extend("x-positional" = true))]
+        args: Vec<String>,
+    },
 }
 
 /// Request sent from [`DebugTool`] to the host broker.
@@ -410,6 +436,8 @@ pub enum DebugResult {
     },
     /// Target terminated or exited.
     Terminated(TerminationSummary),
+    /// One-shot crash diagnostics captured by `crash`.
+    Crash(Box<CrashSnapshot>),
 }
 
 impl DebugResult {
@@ -638,8 +666,42 @@ mod tests {
         assert!(json.contains("\"break-function\""));
         assert!(json.contains("\"step-in\""));
         assert!(json.contains("\"step-out\""));
+        assert!(json.contains("\"crash\""));
+        assert!(json.contains("\"disasm_lines\""));
         assert!(!json.contains("lldb-dap"));
         assert!(!json.contains("debugpy"));
+    }
+
+    #[test]
+    fn crash_args_deserialize_defaults_and_round_trip() {
+        let parsed: DebugArgs =
+            serde_json::from_str(r#"{"command":"crash","program":"./bin/boom"}"#).unwrap();
+        assert_eq!(
+            parsed,
+            DebugArgs::Crash {
+                program: "./bin/boom".to_owned(),
+                adapter: None,
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms: None,
+                disasm_lines: None,
+                args: Vec::new(),
+            }
+        );
+
+        let full = DebugArgs::Crash {
+            program: "./bin/boom".to_owned(),
+            adapter: Some("lldb".to_owned()),
+            cwd: Some("/tmp/work".to_owned()),
+            env: vec!["RUST_BACKTRACE=1".to_owned()],
+            timeout_ms: Some(15_000),
+            disasm_lines: Some(24),
+            args: vec!["--crash".to_owned(), "42".to_owned()],
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(json.contains("\"command\":\"crash\""));
+        let decoded: DebugArgs = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, full);
     }
 
     #[test]
