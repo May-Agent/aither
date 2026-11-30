@@ -623,7 +623,7 @@ async fn a_container_setup_runs_outside_the_sandbox_that_a_confined_child_gets()
         "{script}"
     );
     assert!(
-        script.contains("run --working-dir '/workspace' "),
+        script.contains("run --process-isolation subreaper --working-dir '/workspace' "),
         "{script}"
     );
     assert!(script.contains("--grant '/workspace/space=rw'"), "{script}");
@@ -774,7 +774,7 @@ async fn a_confined_container_child_starts_where_it_was_asked_inside_its_own_san
 
     let script = started.lock().unwrap()[0].0.clone();
     assert!(
-        script.contains("run --working-dir '/workspace/space' "),
+        script.contains("run --process-isolation subreaper --working-dir '/workspace/space' "),
         "the sandbox is rooted at the child's own directory: {script}"
     );
     assert!(
