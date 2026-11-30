@@ -10293,7 +10293,7 @@ mod tests {
         )
         .expect("wrap script");
         assert!(wrapped.contains(
-            "\"$AITHER_HEEL_BIN\" run --isolation permissive --working-dir '/workspace' \
+            "\"$AITHER_HEEL_BIN\" run --process-isolation subreaper --isolation permissive --working-dir '/workspace' \
              --env-passthrough PATH --env-passthrough HOME"
         ));
         assert!(wrapped.contains(&executable));
@@ -10307,7 +10307,7 @@ mod tests {
             .expect("wrap script");
         assert!(bare.contains("AITHER_HEEL_BIN=\"$(command -v heel || true)\""));
         assert!(bare.contains(
-            "\"$AITHER_HEEL_BIN\" run --isolation permissive --working-dir '/workspace' \
+            "\"$AITHER_HEEL_BIN\" run --process-isolation subreaper --isolation permissive --working-dir '/workspace' \
              --env-passthrough PATH --env-passthrough HOME"
         ));
         assert!(bare.contains(&executable));
@@ -12278,7 +12278,10 @@ mod tests {
             .iter()
             .find(|script| script.contains("fetch"))
             .expect("the refresh ran in the container");
-        assert!(refresh.contains("run --working-dir"), "{refresh}");
+        assert!(
+            refresh.contains("run --process-isolation subreaper --working-dir"),
+            "{refresh}"
+        );
         assert!(
             refresh.contains("--grant '/workspace/repository/.git/worktrees/seven/subagent=rw'"),
             "{refresh}"
@@ -12763,7 +12766,7 @@ mod tests {
             "the container is the main agent's boundary: {main}"
         );
         assert!(
-            sub.contains("\"$AITHER_HEEL_BIN\" run --working-dir"),
+            sub.contains("\"$AITHER_HEEL_BIN\" run --process-isolation subreaper --working-dir"),
             "{sub}"
         );
         assert!(!sub.contains("--isolation permissive"), "{sub}");
