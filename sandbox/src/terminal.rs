@@ -2224,8 +2224,12 @@ impl<E: Executor + Clone + 'static> Shell<E> {
             .await
             .map(Execution::Detached);
         }
-        let outcome =
-            wait_for_foreground_result(&spawned.result, self.limits.foreground_wait.get()).await;
+        let outcome = wait_for_foreground_result(
+            &spawned.result,
+            &self.limits.foreground_wait,
+            prepared.launch.id(),
+        )
+        .await;
         let outcome = outcome.or_else(|| spawned.result.try_recv().ok());
         match outcome {
             Some(Ok(result)) => {
@@ -3541,19 +3545,103 @@ fn failed_run(wording: &dyn ShellWording, detail: &str) -> ShellCallError {
     ShellCallError::RunFailed(wording.run_failure(&RunFailure::Failed { detail }))
 }
 
-/// Races the result channel against the foreground limit.
+/// Races the result channel against the foreground window for `launch`,
+/// suspending automatic promotion while a [`crate::ForegroundHold`] is active
+/// for `launch`.
 ///
-/// Returns `None` when the limit expired (or the channel was dropped, which
-/// the caller treats the same way — the job is finished or killed).
+/// Returns `None` when the foreground window expired without an active hold
+/// (or the channel was dropped, which the caller treats the same way — the job
+/// is finished or killed).
 async fn wait_for_foreground_result(
     result_rx: &Receiver<Result<CompletedCommand, String>>,
-    limit: Duration,
+    foreground_wait: &ForegroundWait,
+    launch: crate::LaunchId,
 ) -> Option<Result<CompletedCommand, String>> {
-    futures_lite::future::or(async { result_rx.recv().await.ok() }, async {
-        async_io::Timer::after(limit).await;
-        result_rx.try_recv().ok()
-    })
-    .await
+    enum HeldWake {
+        Result(Option<Result<CompletedCommand, String>>),
+        Released,
+    }
+
+    enum UnheldWake {
+        Result(Option<Result<CompletedCommand, String>>),
+        Held,
+        Expired,
+    }
+
+    let mut remaining = foreground_wait.get();
+    loop {
+        if foreground_wait.is_held(launch) {
+            let released = async {
+                loop {
+                    let listener = foreground_wait.listen();
+                    if !foreground_wait.is_held(launch) {
+                        return;
+                    }
+                    listener.await;
+                }
+            };
+            match futures_lite::future::or(
+                async { HeldWake::Result(result_rx.recv().await.ok()) },
+                async {
+                    released.await;
+                    HeldWake::Released
+                },
+            )
+            .await
+            {
+                HeldWake::Result(outcome) => return outcome,
+                HeldWake::Released => {
+                    // Grant a fresh foreground window once the held operation
+                    // completes so shell cleanup and trailing quick steps finish
+                    // cleanly while subsequent slow commands still promote.
+                    remaining = foreground_wait.get();
+                    continue;
+                }
+            }
+        }
+
+        if remaining.is_zero() {
+            return result_rx.try_recv().ok();
+        }
+
+        let started = std::time::Instant::now();
+        let acquired = async {
+            loop {
+                let listener = foreground_wait.listen();
+                if foreground_wait.is_held(launch) {
+                    return;
+                }
+                listener.await;
+            }
+        };
+        match futures_lite::future::or(
+            async { UnheldWake::Result(result_rx.recv().await.ok()) },
+            futures_lite::future::or(
+                async {
+                    acquired.await;
+                    UnheldWake::Held
+                },
+                async {
+                    async_io::Timer::after(remaining).await;
+                    UnheldWake::Expired
+                },
+            ),
+        )
+        .await
+        {
+            UnheldWake::Result(outcome) => return outcome,
+            UnheldWake::Held => {
+                remaining = remaining.saturating_sub(started.elapsed());
+            }
+            UnheldWake::Expired => {
+                if foreground_wait.is_held(launch) {
+                    remaining = Duration::ZERO;
+                    continue;
+                }
+                return result_rx.try_recv().ok();
+            }
+        }
+    }
 }
 
 /// Detaches the running task `task_id` as a job: its output goes to a file
@@ -10731,6 +10819,237 @@ mod tests {
             .expect("terminal call should succeed");
         let text = render_terminal_result(&result);
         assert!(text.contains("working\nend"), "{text}");
+    }
+
+    struct HoldCommand {
+        foreground_wait: crate::ForegroundWait,
+        launch: crate::LaunchId,
+        delay: Duration,
+    }
+
+    impl heel::IpcCommand for HoldCommand {
+        fn name(&self) -> Cow<'static, str> {
+            "hold_sleep".into()
+        }
+
+        type Args = NoArgs;
+        type Response = String;
+
+        fn handle(
+            &self,
+            _args: Self::Args,
+            _context: heel::IpcContext,
+        ) -> impl std::future::Future<Output = Result<Self::Response, heel::IpcError>> + Send
+        {
+            let foreground_wait = self.foreground_wait.clone();
+            let launch = self.launch;
+            let delay = self.delay;
+            async move {
+                let _hold = foreground_wait.hold(launch);
+                async_io::Timer::after(delay).await;
+                Ok("delegated ok".to_owned())
+            }
+        }
+    }
+
+    struct HoldProvider {
+        foreground_wait: crate::ForegroundWait,
+        delay: Duration,
+    }
+
+    impl crate::IpcProvider for HoldProvider {
+        fn router(&self, launch: &crate::LaunchInfo) -> Option<heel::IpcRouter> {
+            Some(heel::IpcRouter::new().register(HoldCommand {
+                foreground_wait: self.foreground_wait.clone(),
+                launch: launch.launch.expect("a shell names its launches"),
+                delay: self.delay,
+            }))
+        }
+    }
+
+    /// A launch holding `ForegroundWait` stays in the foreground past the
+    /// normal window without interfering with concurrent unheld launches or
+    /// explicit `background: true` calls.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_ipc_command_stays_in_foreground_while_unheld_and_background_detach() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let mut tool = configured_test_terminal(
+            dir.path(),
+            Duration::from_millis(600),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
+        tool.ipc = Some(crate::AnyIpcProvider::new(HoldProvider {
+            foreground_wait: tool.foreground_wait(),
+            delay: Duration::from_millis(1200),
+        }));
+
+        let held_call = tool.call(
+            ShellArgs {
+                description: "held ipc".to_string(),
+                script: "hold_sleep".to_string(),
+                interpreter: Interpreter::Shell,
+                sandbox: SandboxMode::Sandboxed,
+                location: None,
+                resolution: MediaResolution::Auto,
+                max_lines: Some(50),
+                raw: false,
+                timeout: 30,
+                background: false,
+            },
+            ToolContext::new(),
+        );
+        let unheld_call = tool.call(
+            ShellArgs {
+                description: "unheld shell".to_string(),
+                script: "sleep 2 & wait; echo plain".to_string(),
+                interpreter: Interpreter::Shell,
+                sandbox: SandboxMode::Sandboxed,
+                location: None,
+                resolution: MediaResolution::Auto,
+                max_lines: Some(50),
+                raw: false,
+                timeout: 30,
+                background: false,
+            },
+            ToolContext::new(),
+        );
+        let explicit_bg_call = tool.call(
+            ShellArgs {
+                description: "explicit background held ipc".to_string(),
+                script: "hold_sleep".to_string(),
+                interpreter: Interpreter::Shell,
+                sandbox: SandboxMode::Sandboxed,
+                location: None,
+                resolution: MediaResolution::Auto,
+                max_lines: Some(50),
+                raw: false,
+                timeout: 30,
+                background: true,
+            },
+            ToolContext::new(),
+        );
+
+        let (held, (unheld, explicit_bg)) = futures_lite::future::zip(
+            held_call,
+            futures_lite::future::zip(unheld_call, explicit_bg_call),
+        )
+        .await;
+
+        let held_text = render_terminal_result(&held.expect("held call should succeed"));
+        assert!(
+            held_text.contains("delegated ok") && !held_text.contains("Started in background"),
+            "held ipc call should complete in foreground: {held_text}"
+        );
+
+        let unheld_text = render_terminal_result(&unheld.expect("unheld call should succeed"));
+        assert!(
+            unheld_text.contains("Started in background with PID "),
+            "concurrent unheld call should still promote: {unheld_text}"
+        );
+
+        let bg_text = render_terminal_result(&explicit_bg.expect("background call should succeed"));
+        assert!(
+            bg_text.contains("Started in background with PID "),
+            "explicit background: true should detach immediately: {bg_text}"
+        );
+        let _ = tool.jobs().kill_all().await;
+    }
+
+    /// Dropping a foreground hold resumes normal foreground promotion for
+    /// subsequent slow shell work in the same script.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn releasing_a_foreground_hold_resumes_promotion_for_trailing_work() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let mut tool = configured_test_terminal(
+            dir.path(),
+            Duration::from_millis(500),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
+        tool.ipc = Some(crate::AnyIpcProvider::new(HoldProvider {
+            foreground_wait: tool.foreground_wait(),
+            delay: Duration::from_millis(700),
+        }));
+
+        let result = tool
+            .call(
+                ShellArgs {
+                    description: "held then slow".to_string(),
+                    script: "hold_sleep && { sleep 2 & wait; }; echo after".to_string(),
+                    interpreter: Interpreter::Shell,
+                    sandbox: SandboxMode::Sandboxed,
+                    location: None,
+                    resolution: MediaResolution::Auto,
+                    max_lines: Some(50),
+                    raw: false,
+                    timeout: 30,
+                    background: false,
+                },
+                ToolContext::new(),
+            )
+            .await
+            .expect("terminal call should succeed");
+        let text = render_terminal_result(&result);
+        assert!(
+            text.contains("Started in background with PID "),
+            "trailing slow work after hold release should promote: {text}"
+        );
+        let _ = tool.jobs().kill_all().await;
+    }
+
+    /// A held launch is still killed and returned when its `timeout` expires.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_ipc_command_still_honors_command_timeout() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let mut tool = configured_test_terminal(
+            dir.path(),
+            Duration::from_millis(500),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
+        tool.ipc = Some(crate::AnyIpcProvider::new(HoldProvider {
+            foreground_wait: tool.foreground_wait(),
+            delay: Duration::from_secs(10),
+        }));
+
+        let result = tool
+            .call(
+                ShellArgs {
+                    description: "held ipc timeout".to_string(),
+                    script: "hold_sleep".to_string(),
+                    interpreter: Interpreter::Shell,
+                    sandbox: SandboxMode::Sandboxed,
+                    location: None,
+                    resolution: MediaResolution::Auto,
+                    max_lines: Some(50),
+                    raw: false,
+                    timeout: 2,
+                    background: false,
+                },
+                ToolContext::new(),
+            )
+            .await
+            .expect("timed-out call should return a command result");
+        let command = result
+            .command()
+            .expect("timed-out held call stays foreground");
+        assert!(
+            matches!(command.outcome, CommandOutcome::Killed { .. }),
+            "expected timeout kill for held launch, got {:?}",
+            command.outcome
+        );
+        let text = render_terminal_result(&result);
+        assert!(
+            !text.contains("Started in background"),
+            "timed-out held launch must not promote to background: {text}"
+        );
     }
 
     /// A script the sandboxed command writes into its working directory and
