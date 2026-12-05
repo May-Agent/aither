@@ -593,6 +593,7 @@ dependencies = [
  "bollard",
  "brush-parser",
  "dunce",
+ "event-listener",
  "executor-core",
  "flate2",
  "futures",
