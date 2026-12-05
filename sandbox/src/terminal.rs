@@ -3547,11 +3547,11 @@ fn failed_run(wording: &dyn ShellWording, detail: &str) -> ShellCallError {
 
 /// Races the result channel against the foreground window for `launch`,
 /// suspending automatic promotion while a [`crate::ForegroundHold`] is active
-/// for `launch`.
+/// for `launch` and detaching immediately whenever a
+/// [`crate::ForegroundDetach`] guard is active in the scope.
 ///
-/// Returns `None` when the foreground window expired without an active hold
-/// (or the channel was dropped, which the caller treats the same way — the job
-/// is finished or killed).
+/// Returns `None` when the foreground window expired without an active hold,
+/// when immediate detachment was requested, or when the channel was dropped.
 async fn wait_for_foreground_result(
     result_rx: &Receiver<Result<CompletedCommand, String>>,
     foreground_wait: &ForegroundWait,
@@ -3564,17 +3564,21 @@ async fn wait_for_foreground_result(
 
     enum UnheldWake {
         Result(Option<Result<CompletedCommand, String>>),
-        Held,
+        StateChanged,
         Expired,
     }
 
     let mut remaining = foreground_wait.get();
     loop {
+        if foreground_wait.is_detached() {
+            return result_rx.try_recv().ok();
+        }
+
         if foreground_wait.is_held(launch) {
             let released = async {
                 loop {
                     let listener = foreground_wait.listen();
-                    if !foreground_wait.is_held(launch) {
+                    if !foreground_wait.is_held(launch) || foreground_wait.is_detached() {
                         return;
                     }
                     listener.await;
@@ -3591,6 +3595,9 @@ async fn wait_for_foreground_result(
             {
                 HeldWake::Result(outcome) => return outcome,
                 HeldWake::Released => {
+                    if foreground_wait.is_detached() {
+                        return result_rx.try_recv().ok();
+                    }
                     // Grant a fresh foreground window once the held operation
                     // completes so shell cleanup and trailing quick steps finish
                     // cleanly while subsequent slow commands still promote.
@@ -3605,10 +3612,10 @@ async fn wait_for_foreground_result(
         }
 
         let started = std::time::Instant::now();
-        let acquired = async {
+        let state_changed = async {
             loop {
                 let listener = foreground_wait.listen();
-                if foreground_wait.is_held(launch) {
+                if foreground_wait.is_held(launch) || foreground_wait.is_detached() {
                     return;
                 }
                 listener.await;
@@ -3618,8 +3625,8 @@ async fn wait_for_foreground_result(
             async { UnheldWake::Result(result_rx.recv().await.ok()) },
             futures_lite::future::or(
                 async {
-                    acquired.await;
-                    UnheldWake::Held
+                    state_changed.await;
+                    UnheldWake::StateChanged
                 },
                 async {
                     async_io::Timer::after(remaining).await;
@@ -3630,10 +3637,16 @@ async fn wait_for_foreground_result(
         .await
         {
             UnheldWake::Result(outcome) => return outcome,
-            UnheldWake::Held => {
+            UnheldWake::StateChanged => {
+                if foreground_wait.is_detached() {
+                    return result_rx.try_recv().ok();
+                }
                 remaining = remaining.saturating_sub(started.elapsed());
             }
             UnheldWake::Expired => {
+                if foreground_wait.is_detached() {
+                    return result_rx.try_recv().ok();
+                }
                 if foreground_wait.is_held(launch) {
                     remaining = Duration::ZERO;
                     continue;
@@ -11050,6 +11063,120 @@ mod tests {
             !text.contains("Started in background"),
             "timed-out held launch must not promote to background: {text}"
         );
+    }
+
+    /// `ForegroundWait::detach_foreground` immediately promotes both held and
+    /// unheld foreground launches in that scope without killing them, while
+    /// leaving sibling scopes unaffected.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detach_foreground_promotes_scope_immediately_without_killing_or_affecting_siblings() {
+        let dir_a = tempfile::tempdir().expect("temp dir a should be created");
+        let dir_b = tempfile::tempdir().expect("temp dir b should be created");
+        let shared_wait = ForegroundWait::new(Duration::from_secs(30));
+
+        let mut tool_a = fresh_terminal(dir_a.path()).await;
+        tool_a.limits.foreground_wait = shared_wait.scoped();
+        tool_a.ipc = Some(crate::AnyIpcProvider::new(HoldProvider {
+            foreground_wait: tool_a.foreground_wait(),
+            delay: Duration::from_millis(1200),
+        }));
+
+        let mut tool_b = fresh_terminal(dir_b.path()).await;
+        tool_b.limits.foreground_wait = shared_wait.scoped();
+        tool_b.ipc = Some(crate::AnyIpcProvider::new(HoldProvider {
+            foreground_wait: tool_b.foreground_wait(),
+            delay: Duration::from_millis(1200),
+        }));
+
+        let bg_events_a = tool_a.background_receiver();
+        let wait_a = tool_a.foreground_wait();
+
+        let detach_trigger = async move {
+            async_io::Timer::after(Duration::from_millis(300)).await;
+            wait_a.detach_foreground()
+        };
+
+        let fg_args = |description: &str, script: &str| ShellArgs {
+            description: description.to_string(),
+            script: script.to_string(),
+            interpreter: Interpreter::Shell,
+            sandbox: SandboxMode::Sandboxed,
+            location: None,
+            resolution: MediaResolution::Auto,
+            max_lines: Some(50),
+            raw: false,
+            timeout: 30,
+            background: false,
+        };
+
+        let held_a = tool_a.call(fg_args("held in scope a", "hold_sleep"), ToolContext::new());
+        let unheld_a = tool_a.call(
+            fg_args("unheld in scope a", "sleep 3 & wait; echo plain"),
+            ToolContext::new(),
+        );
+        let held_b = tool_b.call(fg_args("held in scope b", "hold_sleep"), ToolContext::new());
+
+        let started = std::time::Instant::now();
+        let ((held_a_res, (unheld_a_res, _detach_guard)), sibling_res) =
+            Box::pin(futures_lite::future::zip(
+                futures_lite::future::zip(
+                    async { (held_a.await, started.elapsed()) },
+                    futures_lite::future::zip(
+                        async { (unheld_a.await, started.elapsed()) },
+                        detach_trigger,
+                    ),
+                ),
+                held_b,
+            ))
+            .await;
+
+        let (held_a_out, held_a_elapsed) = held_a_res;
+        let held_a_text = render_terminal_result(&held_a_out.expect("held a should succeed"));
+        assert!(
+            held_a_text.contains("Started in background with PID "),
+            "detach_foreground must promote held launch immediately: {held_a_text}"
+        );
+        assert!(
+            held_a_elapsed < Duration::from_secs(2),
+            "held launch should detach promptly, took {held_a_elapsed:?}"
+        );
+
+        let (unheld_a_out, unheld_a_elapsed) = unheld_a_res;
+        let unheld_a_text = render_terminal_result(&unheld_a_out.expect("unheld a should succeed"));
+        assert!(
+            unheld_a_text.contains("Started in background with PID "),
+            "detach_foreground must promote unheld launch immediately: {unheld_a_text}"
+        );
+        assert!(
+            unheld_a_elapsed < Duration::from_secs(2),
+            "unheld launch should detach promptly, took {unheld_a_elapsed:?}"
+        );
+
+        let sibling_text = render_terminal_result(&sibling_res.expect("held b should succeed"));
+        assert!(
+            sibling_text.contains("delegated ok")
+                && !sibling_text.contains("Started in background"),
+            "sibling scope must stay unaffected by scope a detach: {sibling_text}"
+        );
+
+        // Confirm scope a's detached held job keeps running to normal exit (not killed).
+        let pid_marker = "Started in background with PID ";
+        let start = held_a_text.find(pid_marker).expect("pid marker") + pid_marker.len();
+        let pid: u32 = held_a_text[start..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse().ok())
+            .expect("detached pid");
+        let completed = wait_for_completed_task(&bg_events_a, pid).await;
+        assert!(
+            matches!(
+                completed.info.status,
+                crate::JobStatus::Completed { exit_code: 0, .. }
+            ),
+            "detached held job must finish cleanly without being killed: {completed:?}"
+        );
+        let _ = tool_a.jobs().kill_all().await;
     }
 
     /// A script the sandboxed command writes into its working directory and
