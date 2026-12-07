@@ -670,6 +670,79 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn description_policy_controls_schema_properties_and_required_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let build_with = |policy: DescriptionPolicy| {
+            let dir = directory.path().to_path_buf();
+            async move {
+                let heel = crate::test_heel::binary().await.expect("a heel for tests");
+                let sandbox = Sandbox::new(
+                    Backend::Host { heel },
+                    executor_core::tokio::TokioGlobal,
+                    &dir,
+                );
+                Shell::builder_on_host(sandbox, HostLaunch::new("/bin/bash"))
+                    .interpreters([Interpreter::Shell])
+                    .limits(test_budgets::limits())
+                    .output(test_budgets::output_policy())
+                    .wording(test_wording::TestWording)
+                    .tools(test_wording::job_tools())
+                    .description_policy(policy)
+                    .build()
+                    .await
+                    .expect("shell builds")
+            }
+        };
+
+        let required_schema = build_with(DescriptionPolicy::Required)
+            .await
+            .tool()
+            .arguments_schema()
+            .to_value();
+        assert!(required_schema["properties"].get("description").is_some());
+        assert!(
+            required_schema["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|name| name == "description")
+        );
+
+        let unsandboxed_schema = build_with(DescriptionPolicy::UnsandboxedOnly)
+            .await
+            .tool()
+            .arguments_schema()
+            .to_value();
+        assert!(
+            unsandboxed_schema["properties"]
+                .get("description")
+                .is_some()
+        );
+        assert!(
+            !unsandboxed_schema["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|name| name == "description")
+        );
+
+        let omitted_schema = build_with(DescriptionPolicy::Omitted)
+            .await
+            .tool()
+            .arguments_schema()
+            .to_value();
+        assert!(omitted_schema["properties"].get("description").is_none());
+        assert!(
+            !omitted_schema["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|name| name == "description")
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn omitting_description_removes_it_from_schema_and_accepts_blank_calls() {
         let directory = tempfile::tempdir().unwrap();
@@ -715,6 +788,7 @@ mod tests {
         assert!(output.render_for_model().contains("ok"));
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn unsandboxed_only_policy_keeps_optional_property_and_enforces_description_on_unsafe() {
         use std::sync::{Arc, Mutex};
