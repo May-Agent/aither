@@ -1276,6 +1276,13 @@ impl ToolDefinition {
         &self.description
     }
 
+    /// Borrows the raw JSON schema for the tool's arguments, preserving
+    /// `oneOf`/`anyOf` variants and custom extension keywords (`x-*`).
+    #[must_use]
+    pub const fn arguments_schema(&self) -> &Schema {
+        &self.arguments
+    }
+
     /// Return an OpenAI-compatible JSON schema for the tool's arguments.
     ///
     /// This schema has an object type at the root, as required by `OpenAI`.

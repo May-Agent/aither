@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use executor_core::AnyExecutor;
 
-use super::{Interpreter, Shell, ShellToolSettings, TerminalError};
+use super::{DescriptionPolicy, Interpreter, Shell, ShellToolSettings, TerminalError};
 use crate::output_treatment::AnyTreatOutput;
 use crate::pipeline::{AnyPlanPipelines, PlanPipelines};
 use crate::rewrite::{AnyRewriteScript, RewriteScript};
@@ -36,6 +36,7 @@ pub struct ShellParts {
     pub(crate) treat_output: Option<AnyTreatOutput>,
     pub(crate) plan_pipelines: Option<AnyPlanPipelines>,
     pub(crate) host_shell: Option<HostLaunch>,
+    pub(crate) description_policy: DescriptionPolicy,
 }
 
 /// Builds a [`Shell`] on the [`Sandbox`] its scripts run in.
@@ -58,6 +59,7 @@ pub struct ShellBuilder<I, L, O, W, T> {
     treat_output: Option<AnyTreatOutput>,
     plan_pipelines: Option<AnyPlanPipelines>,
     host_shell: Option<HostLaunch>,
+    description_policy: DescriptionPolicy,
 }
 
 impl Shell<Arc<AnyExecutor>> {
@@ -85,6 +87,7 @@ impl Shell<Arc<AnyExecutor>> {
             treat_output: None,
             plan_pipelines: None,
             host_shell: None,
+            description_policy: DescriptionPolicy::Required,
         }
     }
 
@@ -112,6 +115,7 @@ impl Shell<Arc<AnyExecutor>> {
             treat_output: None,
             plan_pipelines: None,
             host_shell: Some(host_shell),
+            description_policy: DescriptionPolicy::Required,
         }
     }
 }
@@ -186,6 +190,15 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
         self
     }
 
+    /// Configures how the model-facing shell tool exposes and validates the
+    /// `description` argument (defaults to [`DescriptionPolicy::Required`]).
+    /// Inherited by subagent shells derived from this shell.
+    #[must_use]
+    pub const fn description_policy(mut self, policy: DescriptionPolicy) -> Self {
+        self.description_policy = policy;
+        self
+    }
+
     /// The interpreters a script may run under, and the ones the model's
     /// `interpreter` argument lists.
     #[must_use]
@@ -208,6 +221,7 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
             treat_output: self.treat_output,
             plan_pipelines: self.plan_pipelines,
             host_shell: self.host_shell,
+            description_policy: self.description_policy,
         }
     }
 
@@ -229,6 +243,7 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
             treat_output: self.treat_output,
             plan_pipelines: self.plan_pipelines,
             host_shell: self.host_shell,
+            description_policy: self.description_policy,
         }
     }
 
@@ -250,6 +265,7 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
             treat_output: self.treat_output,
             plan_pipelines: self.plan_pipelines,
             host_shell: self.host_shell,
+            description_policy: self.description_policy,
         }
     }
 
@@ -274,6 +290,7 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
             treat_output: self.treat_output,
             plan_pipelines: self.plan_pipelines,
             host_shell: self.host_shell,
+            description_policy: self.description_policy,
         }
     }
 
@@ -299,6 +316,7 @@ impl<I, L, O, W, T> ShellBuilder<I, L, O, W, T> {
             treat_output: self.treat_output,
             plan_pipelines: self.plan_pipelines,
             host_shell: self.host_shell,
+            description_policy: self.description_policy,
         }
     }
 }
@@ -337,6 +355,7 @@ impl
             treat_output,
             plan_pipelines,
             host_shell,
+            description_policy,
         } = self;
         let executor = sandbox.executor();
         Shell::from_parts(
@@ -356,6 +375,7 @@ impl
                 treat_output,
                 plan_pipelines,
                 host_shell,
+                description_policy,
             },
         )
         .await
@@ -647,6 +667,149 @@ mod tests {
         assert!(
             schema["$defs"]["Interpreter"].get("description").is_none(),
             "{schema}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn omitting_description_removes_it_from_schema_and_accepts_blank_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let heel = crate::test_heel::binary().await.expect("a heel for tests");
+        let sandbox = Sandbox::new(
+            Backend::Host { heel },
+            executor_core::tokio::TokioGlobal,
+            directory.path(),
+        );
+        let shell = Shell::builder_on_host(sandbox, HostLaunch::new("/bin/bash"))
+            .interpreters([Interpreter::Shell])
+            .limits(test_budgets::limits())
+            .output(test_budgets::output_policy())
+            .wording(test_wording::TestWording)
+            .tools(test_wording::job_tools())
+            .description_policy(DescriptionPolicy::Omitted)
+            .build()
+            .await
+            .expect("shell builds");
+
+        let schema = shell.tool().arguments_schema().to_value();
+        let properties = schema["properties"].as_object().expect("object schema");
+        assert!(
+            !properties.contains_key("description"),
+            "description must be omitted when policy is Omitted: {schema}"
+        );
+        let required = schema["required"].as_array().expect("required array");
+        assert!(
+            !required.iter().any(|name| name == "description"),
+            "description must not be required when Omitted: {schema}"
+        );
+
+        let arguments: super::super::ShellArgs = serde_json::from_value(serde_json::json!({
+            "script": "printf ok",
+            "timeout": 5
+        }))
+        .expect("description is optional in ShellArgs");
+        let output = shell
+            .tool()
+            .call(arguments, aither_core::llm::ToolContext::new())
+            .await
+            .expect("blank description succeeds for sandboxed calls");
+        assert!(output.render_for_model().contains("ok"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unsandboxed_only_policy_keeps_optional_property_and_enforces_description_on_unsafe() {
+        use std::sync::{Arc, Mutex};
+
+        use aither_core::llm::{Approval, ApprovalRequest, Approver, ApproverFailure};
+
+        #[derive(Clone, Default)]
+        struct RecordingApprover(Arc<Mutex<Vec<Option<String>>>>);
+
+        impl Approver for RecordingApprover {
+            fn approve(
+                &self,
+                request: ApprovalRequest,
+            ) -> impl Future<Output = Result<Approval, ApproverFailure>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(request.reason().map(str::to_owned));
+                std::future::ready(Ok(Approval::Approved))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let heel = crate::test_heel::binary().await.expect("a heel for tests");
+        let sandbox = Sandbox::new(
+            Backend::Host { heel },
+            executor_core::tokio::TokioGlobal,
+            directory.path(),
+        );
+        let approver = RecordingApprover::default();
+        let shell = Shell::builder_on_host(sandbox, HostLaunch::new("/bin/bash"))
+            .interpreters([Interpreter::Shell])
+            .limits(test_budgets::limits())
+            .output(test_budgets::output_policy())
+            .wording(test_wording::TestWording)
+            .tools(test_wording::job_tools())
+            .description_policy(DescriptionPolicy::UnsandboxedOnly)
+            .build()
+            .await
+            .expect("shell builds")
+            .with_approver(approver.clone());
+
+        let schema = shell.tool().arguments_schema().to_value();
+        let properties = schema["properties"].as_object().expect("object schema");
+        assert!(
+            properties.contains_key("description"),
+            "description must stay in properties for unsandboxed calls: {schema}"
+        );
+        let required = schema["required"].as_array().expect("required array");
+        assert!(
+            !required.iter().any(|name| name == "description"),
+            "description must not be required for sandboxed calls: {schema}"
+        );
+
+        let blank_sandboxed: super::super::ShellArgs = serde_json::from_value(serde_json::json!({
+            "script": "printf ok",
+            "timeout": 5
+        }))
+        .unwrap();
+        let out = shell
+            .tool()
+            .call(blank_sandboxed, aither_core::llm::ToolContext::new())
+            .await
+            .expect("sandboxed blank description succeeds");
+        assert!(out.render_for_model().contains("ok"));
+
+        let blank_unsafe: super::super::ShellArgs = serde_json::from_value(serde_json::json!({
+            "script": "printf unsafe",
+            "sandbox": "unsandboxed",
+            "timeout": 5
+        }))
+        .unwrap();
+        let err = shell
+            .tool()
+            .call(blank_unsafe, aither_core::llm::ToolContext::new())
+            .await
+            .expect_err("unsandboxed call without description must be refused");
+        assert!(err.to_string().contains("description"), "{err}");
+
+        let described_unsafe: super::super::ShellArgs = serde_json::from_value(serde_json::json!({
+            "description": "need host network to query service",
+            "script": "printf unsafe-ok",
+            "sandbox": "unsandboxed",
+            "timeout": 5
+        }))
+        .unwrap();
+        let out = shell
+            .tool()
+            .call(described_unsafe, aither_core::llm::ToolContext::new())
+            .await
+            .expect("described unsandboxed call succeeds once approved");
+        assert!(out.render_for_model().contains("unsafe-ok"));
+        assert_eq!(
+            approver.0.lock().unwrap().as_slice(),
+            [Some("need host network to query service".to_owned())]
         );
     }
 
