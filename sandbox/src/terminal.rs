@@ -362,12 +362,31 @@ fn carry_cwd_script(script: &str, report: &str) -> Result<String, TerminalError>
     })
 }
 
+/// How the model-facing shell tool exposes and validates the `description`
+/// argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DescriptionPolicy {
+    /// Every call requires a non-empty `description`, and `description` is
+    /// required in the tool schema (the default).
+    #[default]
+    Required,
+    /// Only `sandbox: "unsandboxed"` calls require a non-empty `description`.
+    /// `description` remains an optional property in the tool schema so
+    /// unsandboxed calls can supply it while sandboxed calls omit it.
+    UnsandboxedOnly,
+    /// `description` is omitted from the tool schema altogether (for example
+    /// in non-interactive runs where unsandboxed execution is unavailable);
+    /// unsandboxed calls still fail validation if called without one.
+    Omitted,
+}
+
 // The arguments of the shell tool. They carry no rustdoc: the schema's
 // descriptions are the embedder's, supplied by the tool's `ToolIdentity`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[allow(missing_docs, reason = "the schema's descriptions are the embedder's")]
 pub struct ShellArgs {
     // A short explanation of what the command does, shown instead of its source.
+    #[serde(default)]
     pub description: String,
 
     // The source to run.
@@ -958,6 +977,8 @@ pub struct Shell<E> {
     host_launch: Option<crate::HostLaunch>,
     /// Cached host `git` binary `(path, parent_dir)` shared across subagents.
     host_git: Arc<OnceLock<Option<(PathBuf, PathBuf)>>>,
+    /// How the model-facing shell tool exposes and validates `description`.
+    description_policy: DescriptionPolicy,
 }
 
 impl<E: Clone> Clone for Shell<E> {
@@ -993,6 +1014,7 @@ impl<E: Clone> Clone for Shell<E> {
             launches: self.launches.clone(),
             host_launch: self.host_launch.clone(),
             host_git: self.host_git.clone(),
+            description_policy: self.description_policy,
         }
     }
 }
@@ -1173,6 +1195,7 @@ impl<E: Executor + Clone + 'static> Shell<E> {
             launches: Arc::default(),
             host_launch: parts.host_shell,
             host_git: Arc::new(OnceLock::new()),
+            description_policy: parts.description_policy,
         })
     }
 
@@ -1225,6 +1248,7 @@ impl<E: Executor + Clone + 'static> Shell<E> {
                 treat_output: None,
                 plan_pipelines: None,
                 host_shell,
+                description_policy: DescriptionPolicy::Required,
             },
         )
         .await
@@ -1768,6 +1792,7 @@ where
             launches: Arc::default(),
             host_launch: self.host_launch.clone(),
             host_git: self.host_git.clone(),
+            description_policy: self.description_policy,
         })
     }
 
@@ -2068,6 +2093,41 @@ impl<E: Executor + Clone + 'static> Tool for ShellTool<E> {
 
     fn arguments_schema(&self) -> schemars::Schema {
         let mut schema = schemars::schema_for!(ShellArgs);
+        match self.shell.description_policy {
+            DescriptionPolicy::Required => {
+                if let Some(required) = schema
+                    .get_mut("required")
+                    .and_then(serde_json::Value::as_array_mut)
+                    && !required
+                        .iter()
+                        .any(|value| value.as_str() == Some("description"))
+                {
+                    required.insert(0, serde_json::Value::String("description".to_owned()));
+                }
+            }
+            DescriptionPolicy::UnsandboxedOnly => {
+                if let Some(required) = schema
+                    .get_mut("required")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    required.retain(|value| value.as_str() != Some("description"));
+                }
+            }
+            DescriptionPolicy::Omitted => {
+                if let Some(properties) = schema
+                    .get_mut("properties")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    properties.remove("description");
+                }
+                if let Some(required) = schema
+                    .get_mut("required")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    required.retain(|value| value.as_str() != Some("description"));
+                }
+            }
+        }
         let interpreters = self
             .shell
             .interpreters
@@ -2760,6 +2820,7 @@ impl<E: Executor + Clone + 'static> Shell<E> {
             .admit_command(
                 Admission {
                     script: &arguments.script,
+                    description: Some(&arguments.description),
                     interpreter: arguments.interpreter,
                     mode,
                     location: None,
@@ -2879,7 +2940,9 @@ where
         arguments: &ShellArgs,
         cx: &mut ToolContext,
     ) -> Result<ExecutionPreparation, ShellCallError> {
-        if arguments.description.trim().is_empty() {
+        let needs_description = matches!(self.description_policy, DescriptionPolicy::Required)
+            || arguments.sandbox == SandboxMode::Unsandboxed;
+        if needs_description && arguments.description.trim().is_empty() {
             return Err(
                 crate::Refused::call(&**self.wording(), CallRefusal::EmptyDescription).into(),
             );
@@ -2893,6 +2956,7 @@ where
         self.admit_command(
             Admission {
                 script: &arguments.script,
+                description: Some(&arguments.description),
                 interpreter: arguments.interpreter,
                 mode: arguments.sandbox,
                 location: arguments.location.as_deref(),
@@ -3226,6 +3290,7 @@ where
             .admit_command(
                 Admission {
                     script: &run.source,
+                    description: None,
                     interpreter: Interpreter::Shell,
                     mode: run.sandbox,
                     location: None,
@@ -3348,6 +3413,7 @@ where
 /// What [`Shell::admit_command`] admits: a script and how it came.
 struct Admission<'a> {
     script: &'a str,
+    description: Option<&'a str>,
     interpreter: Interpreter,
     mode: SandboxMode,
     /// The SSH server the command names; `None` or empty for home.
@@ -3387,11 +3453,16 @@ impl<'a> Admission<'a> {
 
     /// What the approver is asked about a script the policies only passed.
     fn boundary_request(&self, script: &str) -> ApprovalRequest {
-        let (kind, reason) = if self.mode == SandboxMode::Unsandboxed {
+        let (kind, fallback_reason) = if self.mode == SandboxMode::Unsandboxed {
             ("unsandboxed", "the script runs outside the sandbox")
         } else {
             ("remote", "the script runs on a remote server")
         };
+        let reason = self
+            .description
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(fallback_reason);
         ApprovalRequest::new(ApprovalKind::new(kind), script).with_reason(reason)
     }
 }
@@ -6749,10 +6820,10 @@ mod tests {
         .unwrap_err();
         assert!(missing_timeout.to_string().contains("timeout"));
 
-        let missing_description =
-            serde_json::from_str::<ShellArgs>(r#"{"script":"echo hello","timeout":1}"#)
-                .unwrap_err();
-        assert!(missing_description.to_string().contains("description"));
+        let omitted_description: ShellArgs =
+            serde_json::from_str(r#"{"script":"echo hello","timeout":1}"#)
+                .expect("description defaults to empty when omitted");
+        assert_eq!(omitted_description.description, "");
     }
 
     #[test]
@@ -6772,7 +6843,7 @@ mod tests {
             );
         }
         let required = schema["required"].as_array().expect("required list");
-        for field in ["description", "script", "timeout"] {
+        for field in ["script", "timeout"] {
             assert!(
                 required.iter().any(|name| name == field),
                 "{field} not required in {schema}"
