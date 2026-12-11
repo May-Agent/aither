@@ -10,14 +10,16 @@ mod convert;
 
 fn main() {
     println!("cargo::rerun-if-changed=data/litellm_snapshot.json");
+    println!("cargo::rerun-if-changed=data/models_dev_names.json");
     println!("cargo::rerun-if-changed=src/convert.rs");
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let snapshot_path = Path::new(&manifest_dir).join("data/litellm_snapshot.json");
+    let names_path = Path::new(&manifest_dir).join("data/models_dev_names.json");
 
-    // Read the committed snapshot only. Fetching at build time would make the
+    // Read the committed snapshots only. Fetching at build time would make the
     // generated registry depend on when the build ran rather than on the
-    // commit, and would fail in sandboxed or offline builds. The snapshot is
+    // commit, and would fail in sandboxed or offline builds. The snapshots are
     // refreshed by the `update-models` workflow, which opens a pull request.
     let json_bytes = fs::read(&snapshot_path).unwrap_or_else(|e| {
         panic!(
@@ -25,8 +27,15 @@ fn main() {
             snapshot_path.display()
         )
     });
+    let names_bytes = fs::read(&names_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read display names snapshot at {}: {e}",
+            names_path.display()
+        )
+    });
 
-    let entries = convert::parse_litellm_json(&json_bytes);
+    let mut entries = convert::parse_litellm_json(&json_bytes);
+    convert::apply_display_names(&mut entries, &names_bytes);
 
     let out_dir = env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("generated.rs");
@@ -57,6 +66,12 @@ fn generate_registry_code(entries: &[convert::ConvertedEntry]) -> String {
         code.push_str("    ModelEntry::new_static(\n");
         let _ = writeln!(code, "        {:?},", entry.litellm_id);
         let _ = writeln!(code, "        {:?},", entry.canonical_id);
+        match &entry.display_name {
+            Some(name) => {
+                let _ = writeln!(code, "        Some({name:?}),");
+            }
+            None => code.push_str("        None,\n"),
+        }
         let _ = writeln!(code, "        {provider_expr},");
         let _ = writeln!(code, "        {mode_expr},");
         let _ = writeln!(code, "        {:?},", entry.max_input_tokens);

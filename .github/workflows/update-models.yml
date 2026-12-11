@@ -19,23 +19,83 @@ jobs:
         with:
           ref: main
 
-      - name: Fetch latest LiteLLM snapshot
+      - name: Fetch latest LiteLLM and models.dev snapshots
         id: snapshot
         run: |
           set -euo pipefail
+
+          changed="false"
 
           url="https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
           tmp_file="$(mktemp)"
           curl -fsSL "$url" -o "$tmp_file"
 
-          if cmp -s "$tmp_file" models/data/litellm_snapshot.json; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+          if ! cmp -s "$tmp_file" models/data/litellm_snapshot.json; then
+            mv "$tmp_file" models/data/litellm_snapshot.json
+            changed="true"
+          else
             rm -f "$tmp_file"
-            exit 0
           fi
 
-          mv "$tmp_file" models/data/litellm_snapshot.json
-          echo "changed=true" >> "$GITHUB_OUTPUT"
+          names_tmp="$(mktemp)"
+          python3 - "$names_tmp" <<'PY'
+          import json, sys, urllib.request
+
+          FIRST_PARTY = {
+              "openai", "anthropic", "google", "xai", "deepseek", "mistral",
+              "cohere", "meta", "alibaba", "moonshotai", "zhipuai", "minimax",
+              "perplexity",
+          }
+
+          req = urllib.request.Request(
+              "https://models.dev/api.json",
+              headers={"User-Agent": "aither-models/1.0"},
+          )
+          data = json.loads(urllib.request.urlopen(req, timeout=30).read())
+
+          names = {}
+          for prov, pdata in sorted(data.items()):
+              if not isinstance(pdata, dict) or prov in FIRST_PARTY:
+                  continue
+              for mid, mdata in (pdata.get("models") or {}).items():
+                  if not isinstance(mdata, dict):
+                      continue
+                  name = (mdata.get("name") or "").strip()
+                  if not name:
+                      continue
+                  if ": " in name:
+                      name = name.split(": ", 1)[1].strip()
+                  bare = mid.split("/")[-1].lower()
+                  if bare and name:
+                      names.setdefault(bare, name)
+
+          for prov in sorted(FIRST_PARTY):
+              pdata = data.get(prov)
+              if not isinstance(pdata, dict):
+                  continue
+              for mid, mdata in (pdata.get("models") or {}).items():
+                  if not isinstance(mdata, dict):
+                      continue
+                  name = (mdata.get("name") or "").strip()
+                  if not name:
+                      continue
+                  bare = mid.split("/")[-1].lower()
+                  if bare and name:
+                      names[bare] = name
+
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(names, f, sort_keys=True, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          if ! cmp -s "$names_tmp" models/data/models_dev_names.json; then
+            mv "$names_tmp" models/data/models_dev_names.json
+            changed="true"
+          else
+            rm -f "$names_tmp"
+          fi
+
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         if: steps.snapshot.outputs.changed == 'true'
@@ -73,9 +133,10 @@ jobs:
           # GitHub signs it as github-actions[bot]. The input does not exist
           # before v7.
           sign-commits: true
-          commit-message: "Update LiteLLM model snapshot"
-          title: "Update LiteLLM model snapshot"
+          commit-message: "Update model metadata snapshots"
+          title: "Update model metadata snapshots"
           body: |
-            Automated update of `models/data/litellm_snapshot.json` from LiteLLM upstream.
+            Automated update of `models/data/litellm_snapshot.json` and `models/data/models_dev_names.json`.
           add-paths: |
             models/data/litellm_snapshot.json
+            models/data/models_dev_names.json

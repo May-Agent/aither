@@ -99,19 +99,26 @@ impl ModelRegistry {
 
     /// Exact match on the `LiteLLM` key, then version-suffix normalization.
     ///
-    /// Normalization strips trailing `-vN[:M]`, `-YYYYMMDD`, `-YYYY-MM-DD`,
-    /// `@YYYYMMDD`, and compact `-MMDD` checkpoint dates, rewrites a
-    /// `vMAJOR-MINOR` token to `vMAJOR.MINOR`, and collapses `vMAJOR.MINOR`
-    /// to `vMAJOR` when the dotted form is also a miss, so dated or versioned
-    /// aliases resolve to the base model's record. It never binds a bare
-    /// query to a provider-scoped key (`github_copilot/claude-sonnet-4` only
-    /// answers `github_copilot/` lookups) and never changes the model family:
-    /// an unknown or retired ID returns `None`.
+    /// Normalization bridges bare `MAJOR-MINOR` and `MAJOR.MINOR` separators
+    /// (`grok-4-7` ↔ `grok-4.7`, `claude-opus-4.6` ↔ `claude-opus-4-6`),
+    /// strips trailing `-vN[:M]`, `-YYYYMMDD`, `-YYYY-MM-DD`, `@YYYYMMDD`, and
+    /// compact `-MMDD` checkpoint dates, rewrites a `vMAJOR-MINOR` token to
+    /// `vMAJOR.MINOR`, and collapses `vMAJOR.MINOR` to `vMAJOR` when the dotted
+    /// form is also a miss, so dated or versioned aliases resolve to the base
+    /// model's record. It never binds a bare query to a provider-scoped key
+    /// (`github_copilot/claude-sonnet-4` only answers `github_copilot/`
+    /// lookups) and never changes the model family: an unknown or retired ID
+    /// returns `None`.
     #[must_use]
     pub fn lookup(&self, model_id: &str) -> Option<&ModelEntry> {
         let mut id = model_id.to_lowercase();
         loop {
             if let Some(&idx) = self.index.get(id.as_str()) {
+                return Some(&self.entries[idx]);
+            }
+            if let Some(alt) = alternate_minor_separator(&id)
+                && let Some(&idx) = self.index.get(alt.as_str())
+            {
                 return Some(&self.entries[idx]);
             }
             id = next_lookup_form(&id)?;
@@ -306,6 +313,63 @@ fn find_v_minor(id: &str) -> Option<VMinor> {
     None
 }
 
+/// Alternate separator form of a bare `MAJOR-MINOR` / `MAJOR.MINOR` version
+/// token (`grok-4-7` ↔ `grok-4.7`, `claude-opus-4.6` ↔ `claude-opus-4-6`), or
+/// `None` when `id` carries no such pair.
+///
+/// The major component must immediately follow an ASCII letter or a `-` after
+/// an ASCII letter, and both major and minor are 1–2 ASCII digits, so calendar
+/// dates (`-2024-08-06`) and parameter sizes (`-70b`) are never rewritten.
+fn alternate_minor_separator(id: &str) -> Option<String> {
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let preceded_by_alpha = if i >= 2 && bytes[i - 1] == b'-' {
+            bytes[i - 2].is_ascii_alphabetic()
+        } else if i >= 1 {
+            bytes[i - 1].is_ascii_alphabetic() && bytes[i - 1] != b'v'
+        } else {
+            false
+        };
+        if !preceded_by_alpha || !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let major_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let major_len = i - major_start;
+        if !(1..=2).contains(&major_len) {
+            continue;
+        }
+        let Some(&sep_byte) = bytes.get(i) else {
+            break;
+        };
+        if sep_byte != b'-' && sep_byte != b'.' {
+            continue;
+        }
+        let sep = i;
+        let minor_start = sep + 1;
+        let mut k = minor_start;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+        }
+        let minor_len = k - minor_start;
+        if !(1..=2).contains(&minor_len) {
+            continue;
+        }
+        if k != bytes.len() && bytes[k] != b'-' {
+            continue;
+        }
+        let mut alt = id.to_owned();
+        let replacement = if sep_byte == b'-' { "." } else { "-" };
+        alt.replace_range(sep..=sep, replacement);
+        return Some(alt);
+    }
+    None
+}
+
 /// Convert a `ConvertedEntry` from the shared convert module into a `ModelEntry`.
 fn convert_to_entry(c: convert::ConvertedEntry) -> Option<ModelEntry> {
     let provider = parse_provider_enum(&c.provider);
@@ -352,6 +416,9 @@ fn convert_to_entry(c: convert::ConvertedEntry) -> Option<ModelEntry> {
     }
     if let Some(date) = c.deprecation_date {
         entry = entry.with_deprecation_date(date);
+    }
+    if let Some(name) = c.display_name {
+        entry = entry.with_display_name(name);
     }
 
     Some(entry)
@@ -760,5 +827,48 @@ pub mod tests {
         assert_eq!(both.pricing().image_output_per_token(), Some(2e-5));
         assert_eq!(both.pricing().audio_per_token(), Some(3.2e-5));
         assert_eq!(both.pricing().audio_output_per_token(), Some(6.4e-5));
+    }
+
+    #[test]
+    fn lookup_bridges_hyphen_and_dot_major_minor_versions() {
+        let mut converted = convert::parse_litellm_json(
+            br#"{
+                "xai/grok-4.7": {
+                    "litellm_provider": "xai",
+                    "mode": "chat",
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6
+                },
+                "claude-opus-4-6": {
+                    "litellm_provider": "anthropic",
+                    "mode": "chat",
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6
+                }
+            }"#,
+        );
+        convert::apply_display_names(
+            &mut converted,
+            br#"{"grok-4.7": "Grok 4.7", "claude-opus-4-6": "Claude Opus 4.6"}"#,
+        );
+        let registry = ModelRegistry::from_converted(converted);
+
+        let grok = registry.lookup("grok-4-7").expect("grok-4-7 -> grok-4.7");
+        assert_eq!(grok.id(), "grok-4.7");
+        assert_eq!(grok.display_name(), Some("Grok 4.7"));
+
+        let dated = registry
+            .lookup("grok-4-7-20260601")
+            .expect("dated hyphenated grok-4-7");
+        assert_eq!(dated.id(), "grok-4.7");
+
+        let claude = registry
+            .lookup("claude-opus-4.6")
+            .expect("claude-opus-4.6 -> claude-opus-4-6");
+        assert_eq!(claude.id(), "claude-opus-4-6");
+        assert_eq!(claude.display_name(), Some("Claude Opus 4.6"));
+
+        assert_eq!(super::alternate_minor_separator("gpt-4o-2024-08-06"), None);
+        assert_eq!(super::alternate_minor_separator("llama-3-70b"), None);
     }
 }
