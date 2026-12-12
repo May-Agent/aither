@@ -119,6 +119,16 @@ mod tests {
     }
 
     #[test]
+    fn bundled_entries_carry_display_names_and_resolve_hyphenated_versions() {
+        let grok = lookup("grok-4.7").expect("grok-4.7 in bundled registry");
+        assert_eq!(grok.display_name(), Some("Grok 4.7"));
+
+        let grok_hyphen = lookup("grok-4-7").expect("grok-4-7 resolves to grok-4.7");
+        assert_eq!(grok_hyphen.id(), "grok-4.7");
+        assert_eq!(grok_hyphen.display_name(), Some("Grok 4.7"));
+    }
+
+    #[test]
     fn image_generation_entries_classify_as_image_tier() {
         for entry in models_by_mode(ModelMode::ImageGeneration) {
             assert!(entry.has_ability(Ability::ImageGeneration));

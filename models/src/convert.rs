@@ -251,6 +251,8 @@ pub struct ConvertedEntry {
     pub litellm_id: String,
     /// Model id with the provider prefix stripped.
     pub canonical_id: String,
+    /// Official human-readable display name (e.g. `"Grok 4.7"`), when known.
+    pub display_name: Option<String>,
     /// Canonical provider slug.
     pub provider: String,
     /// What the model does, as a canonical mode string.
@@ -342,6 +344,7 @@ pub fn convert_litellm_entry(key: &str, raw: &RawLiteLLMEntry) -> Option<Convert
     Some(ConvertedEntry {
         litellm_id: key.to_string(),
         canonical_id,
+        display_name: None,
         provider,
         mode: mode.to_string(),
         max_input_tokens: max_input,
@@ -392,6 +395,43 @@ pub fn try_parse_litellm_json(json_bytes: &[u8]) -> Result<Vec<ConvertedEntry>, 
 #[must_use]
 pub fn parse_litellm_json(json_bytes: &[u8]) -> Vec<ConvertedEntry> {
     try_parse_litellm_json(json_bytes).expect("invalid LiteLLM JSON")
+}
+
+/// Fallibly parse a `models.dev` display-name JSON map (`canonical_id -> name`).
+///
+/// # Errors
+///
+/// Returns an error if `json_bytes` is not a valid JSON object of strings.
+pub fn try_parse_display_names_json(
+    json_bytes: &[u8],
+) -> Result<std::collections::HashMap<String, String>, serde_json::Error> {
+    let raw: std::collections::HashMap<String, String> = serde_json::from_slice(json_bytes)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((k.to_lowercase(), trimmed.to_string()))
+            }
+        })
+        .collect())
+}
+
+/// Attach display names from a `models.dev` snapshot map onto `entries` by
+/// matching each entry's canonical ID (case-insensitively).
+///
+/// # Panics
+///
+/// Panics if `names_json` is not a valid JSON object of strings.
+pub fn apply_display_names(entries: &mut [ConvertedEntry], names_json: &[u8]) {
+    let names = try_parse_display_names_json(names_json).expect("invalid display names JSON");
+    for entry in entries {
+        if let Some(name) = names.get(&entry.canonical_id.to_lowercase()) {
+            entry.display_name = Some(name.clone());
+        }
+    }
 }
 
 #[cfg(test)]

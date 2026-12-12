@@ -253,6 +253,7 @@ impl Pricing {
 pub struct ModelEntry {
     litellm_id: Cow<'static, str>,
     canonical_id: Cow<'static, str>,
+    display_name: Option<Cow<'static, str>>,
     provider: Provider,
     mode: ModelMode,
     max_input_tokens: Option<u32>,
@@ -274,6 +275,7 @@ impl ModelEntry {
         Self {
             litellm_id: Cow::Owned(litellm_id),
             canonical_id: Cow::Owned(canonical_id),
+            display_name: None,
             provider,
             mode,
             max_input_tokens: None,
@@ -291,6 +293,7 @@ impl ModelEntry {
     pub const fn new_static(
         litellm_id: &'static str,
         canonical_id: &'static str,
+        display_name: Option<&'static str>,
         provider: Provider,
         mode: ModelMode,
         max_input_tokens: Option<u32>,
@@ -302,6 +305,10 @@ impl ModelEntry {
         Self {
             litellm_id: Cow::Borrowed(litellm_id),
             canonical_id: Cow::Borrowed(canonical_id),
+            display_name: match display_name {
+                Some(s) => Some(Cow::Borrowed(s)),
+                None => None,
+            },
             provider,
             mode,
             max_input_tokens,
@@ -319,6 +326,12 @@ impl ModelEntry {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.canonical_id
+    }
+
+    /// Official human-readable display name (e.g. `"Grok 4.7"`), when known.
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
     }
 
     /// The original `LiteLLM` key (e.g. `"gemini/gemini-2.5-flash"`).
@@ -422,6 +435,13 @@ impl ModelEntry {
     #[must_use]
     pub fn with_deprecation_date(mut self, date: String) -> Self {
         self.deprecation_date = Some(Cow::Owned(date));
+        self
+    }
+
+    /// Sets the official human-readable display name.
+    #[must_use]
+    pub fn with_display_name(mut self, name: String) -> Self {
+        self.display_name = Some(Cow::Owned(name));
         self
     }
 }
