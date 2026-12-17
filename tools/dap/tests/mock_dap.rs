@@ -885,50 +885,12 @@ async fn debug_tool_dispatches_crash_and_renders_snapshot() {
 async fn stdio_transport_frames_dap_messages_with_child_process() {
     use aither_dap::StdioTransport;
 
-    // Minimal POSIX shell mock DAP adapter speaking Content-Length framing over stdio.
-    let script = r#"
-send_frame() {
-    body="$1"
-    len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-    printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}
-while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    case "$line" in
-        Content-Length:*)
-            len=$(printf '%s' "${line#Content-Length:}" | tr -d ' ')
-            ;;
-        "")
-            body=$(dd bs=1 count="$len" 2>/dev/null)
-            case "$body" in
-                *'"command":"initialize"'*)
-                    send_frame '{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true}}'
-                    ;;
-                *'"command":"launch"'*)
-                    send_frame '{"seq":2,"type":"event","event":"initialized"}'
-                    send_frame '{"seq":3,"type":"response","request_seq":2,"success":true,"command":"launch"}'
-                    ;;
-                *'"command":"configurationDone"'*)
-                    send_frame '{"seq":4,"type":"response","request_seq":3,"success":true,"command":"configurationDone"}'
-                    send_frame '{"seq":5,"type":"event","event":"stopped","body":{"reason":"entry","threadId":1}}'
-                    ;;
-                *'"command":"threads"'*)
-                    send_frame '{"seq":6,"type":"response","request_seq":4,"success":true,"command":"threads","body":{"threads":[{"id":1,"name":"main"}]}}'
-                    ;;
-                *'"command":"stackTrace"'*)
-                    send_frame '{"seq":7,"type":"response","request_seq":5,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":1,"name":"main","line":1,"column":1}]}}'
-                    ;;
-                *'"command":"disconnect"'*)
-                    send_frame '{"seq":8,"type":"response","request_seq":6,"success":true,"command":"disconnect"}'
-                    exit 0
-                    ;;
-            esac
-            ;;
-    esac
-done
-"#;
-
-    let transport = StdioTransport::spawn("/bin/sh", &["-c", script]).unwrap();
+    // Python mock DAP adapter speaking Content-Length framing over stdio: a
+    // shell fixture cannot mix line-oriented `read` with byte-exact body reads
+    // because the shell may read ahead into the frame body (dash on Ubuntu does,
+    // bash on macOS does not), so the adapter never answers and the test hangs.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mock_dap_adapter.py");
+    let transport = StdioTransport::spawn("python3", &[script]).unwrap();
     assert!(transport.pid() > 0);
     let (session, _notif_rx) = DebugSession::start(
         &TokioGlobal,
