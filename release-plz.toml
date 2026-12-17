@@ -60,12 +60,20 @@ name = "aither-codex"
 git_tag_name = "codex-v{{ version }}"
 
 [[package]]
+name = "aither-connectivity"
+git_tag_name = "connectivity-v{{ version }}"
+
+[[package]]
 name = "aither-copilot"
 git_tag_name = "copilot-v{{ version }}"
 
 [[package]]
 name = "aither-core"
 git_tag_name = "core-v{{ version }}"
+
+[[package]]
+name = "aither-dap"
+git_tag_name = "dap-v{{ version }}"
 
 [[package]]
 name = "aither-derive"
