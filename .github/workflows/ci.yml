@@ -298,8 +298,33 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cargo-timings-ci-features-${{ matrix.part }}
+          name: cargo-timings-ci-feature-checks-${{ matrix.part }}
           path: target/cargo-timings/
+
+  # Mirrors `cargo publish` verification: each publishable crate alone, its
+  # default features, no dev-dependencies. The workspace's
+  # cargo.unused_dependencies lint is deny, so a dependency a crate's
+  # default build cannot use fails publication — which blocked the 0.32.0
+  # release twice (#878, #880). All-features CI compiles every feature
+  # together and never sees the shape.
+  default-features:
+    name: Default features
+    needs: scope
+    if: github.event_name != 'pull_request' && needs.scope.outputs.packages != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: water-rs/stow@main
+      - uses: ./.github/actions/install-protoc
+      - uses: taiki-e/install-action@cargo-hack
+      - run: cargo hack check --workspace --ignore-private --no-dev-deps
 
   # ------------------------------------------------------------------ coverage
   # Instrumented builds cost roughly double, and coverage of a crate that is
@@ -383,6 +408,7 @@ jobs:
       - test-apple
       - test-full
       - feature-checks
+      - default-features
       - coverage
     runs-on: ubuntu-latest
     timeout-minutes: 5
