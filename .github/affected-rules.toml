@@ -67,3 +67,53 @@ globs = [
     ".github/ISSUE_TEMPLATE/**",
 ]
 mark-changed = []
+
+# affected-crates `[[group]]` lanes read by ci.yml's scope consumers: each
+# downstream job is gated on its lane's `hit`, and the lane's rendered
+# packages/filterset narrow what it runs.
+
+# What the security audit scans: the lockfile and this workflow's job set.
+[[group]]
+name = "audit"
+paths = ["Cargo.lock", ".github/workflows/ci.yml"]
+
+# Workflow and workflow-test changes run the workflow gates, which build no
+# crate.
+[[group]]
+name = "workflow-gates"
+paths = [".github/workflows/**", ".github/tests/**"]
+
+# The feature-combination checks fan out from the root crate's feature list,
+# so only `aither` itself matters.
+[[group]]
+name = "features"
+packages = ["aither"]
+
+# The portability matrix skips the backends that compile C++ from source and
+# the crates those jobs never build. `direct` because the root facade depends
+# on almost everything, so it counts only when its own files change.
+[[group]]
+name = "portability"
+packages = ["*"]
+exclude = ["aither-llama", "aither-ort", "aither-rag", "aither-search", "aither-apple"]
+direct = ["aither"]
+
+# Coverage measures Rust code: llama and ort are mostly bindings to C++, and
+# aither-apple's tests need the Foundation Models SDK, so those stay out.
+[[group]]
+name = "coverage"
+packages = ["*"]
+exclude = ["aither-llama", "aither-ort", "aither-apple"]
+direct = ["aither"]
+
+# The crates built for wasm32: the providers meant to run in a browser, since
+# `aither` itself needs a filesystem and processes.
+[[group]]
+name = "wasm"
+packages = ["aither-core", "aither-openai", "aither-gemini", "aither-claude"]
+
+# The Apple Intelligence lane: aither-apple compiles a Swift bridge and runs
+# only on the Xcode runner.
+[[group]]
+name = "apple"
+packages = ["aither-apple"]
