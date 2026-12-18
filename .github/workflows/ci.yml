@@ -137,6 +137,12 @@ jobs:
       - uses: water-rs/stow@main
       - uses: ./.github/actions/install-protoc
       - run: cargo clippy --all-targets --all-features --timings -- -D warnings
+      # The root crate takes aither-apple only on Apple targets, so no Linux
+      # job compiles it: its Linux-only shape (e.g. an Apple-only dependency
+      # left in the unconditional table) first fails `cargo publish`
+      # verification. Lint that shape here.
+      - name: Clippy aither-apple's non-Apple build
+        run: cargo clippy -p aither-apple --all-targets --all-features --timings -- -D warnings
       - name: Upload cargo timings
         if: always()
         uses: actions/upload-artifact@v4

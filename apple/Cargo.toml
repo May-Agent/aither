@@ -22,8 +22,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 aither-core.workspace = true
 async-channel = "2"
-async-fs = "2"
-futures-util = "0.3"
 futures-lite = "2.6"
 mime = "0.3"
 schemars = "1.2"
@@ -33,7 +31,9 @@ thiserror = "2"
 url = "2"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+async-fs = "2"
 data-url = "0.3"
+futures-util = "0.3"
 zenwave = { workspace = true, features = ["hyper-backend", "rustls"] }
 
 [dev-dependencies]
